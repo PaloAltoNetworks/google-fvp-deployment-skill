@@ -13,8 +13,7 @@ Protection profile**. These steps run on the firewall (PAN-OS), the Customer Sup
 > to validate licensing, onboarding and the ATP workflow; re-check the FVP-specific items
 > after upgrading the image.
 
-Screenshots for every step are in the source repository README
-(section *Configure the NGFW for ATP Plus (Frontier Virtual Patching)*).
+Each step links to the Palo Alto Networks documentation for the exact screens.
 
 ## Checklist
 

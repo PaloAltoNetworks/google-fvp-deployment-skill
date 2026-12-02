@@ -10,6 +10,8 @@
 # Flow: producer apply -> read DEPLOYMENT_GROUP from producer outputs ->
 #       export TF_VAR_deployment_group -> consumer apply.
 # Set AUTO_APPROVE=1 to skip the interactive "yes" prompts (not recommended).
+# Full guide (prerequisites, IAM roles, ATP Plus setup): the README of the
+# agent-skills-google-cloud-nsi-ATP-plus project. ATP Plus checklist: POST-DEPLOY-ATP-PLUS.md
 # =====================================================================================
 set -euo pipefail
 
@@ -30,8 +32,8 @@ tfvar() {  # tfvar <dir> <name> -> value of a simple string variable in terrafor
 }
 
 preflight() {
-  command -v terraform >/dev/null || die "terraform not found - see README.md (Prerequisites)."
-  command -v gcloud    >/dev/null || die "gcloud not found - see README.md (Prerequisites)."
+  command -v terraform >/dev/null || die "terraform not found - install it: https://developer.hashicorp.com/terraform/install"
+  command -v gcloud    >/dev/null || die "gcloud not found - install it: https://cloud.google.com/sdk/docs/install"
   gcloud auth application-default print-access-token >/dev/null 2>&1 \
     || die "No Application Default Credentials. Run: gcloud auth application-default login"
 }

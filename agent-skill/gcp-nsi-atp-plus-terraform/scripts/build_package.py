@@ -313,12 +313,6 @@ def tfvars(header, items):
     return "\n".join(lines) + "\n"
 
 
-def render(text, mapping):
-    for k, v in mapping.items():
-        text = text.replace("__%s__" % k, str(v))
-    return text
-
-
 def read(path):
     with open(path, "r", encoding="utf-8") as fh:
         return fh.read()
@@ -404,22 +398,9 @@ def build(a, out, keygen=True):
     if scope in ("both", "consumer"):
         files.update(_consumer_files(a))
 
+    # No README is generated: the project README is the single guide for the package.
     pkg = os.path.join(TEMPLATES, "package")
     prod = a.get("producer", {})
-    cons = a.get("consumer", {})
-    mapping = {
-        "SCOPE": scope,
-        "PREFIX": a["prefix"] or "(none)",
-        "REGION": a["region"],
-        "MODE": "out-of-band (packet mirroring)",
-        "PRODUCER_PROJECT": prod.get("project_id", "(existing producer - not in this package)"),
-        "CONSUMER_PROJECT": cons.get("project_id", "(not in this package)"),
-        "CONSUMER_NETWORKS": ", ".join(cons.get("consumer_networks", [])) or "(not in this package)",
-        "IMAGE": prod.get("image_name", "(existing producer)"),
-        "LICENSE": prod.get("license_type", "-"),
-        "ATP_SUBSCRIPTION": a.get("atp_plus", {}).get("subscription", "ATP Plus"),
-    }
-    files["README.md"] = (render(read(os.path.join(pkg, "README.md")), mapping), False)
     files["deploy.sh"] = (read(os.path.join(pkg, "deploy.sh")), True)
     files["destroy.sh"] = (read(os.path.join(pkg, "destroy.sh")), True)
     files[".gitignore"] = (read(os.path.join(pkg, "gitignore.txt")), False)

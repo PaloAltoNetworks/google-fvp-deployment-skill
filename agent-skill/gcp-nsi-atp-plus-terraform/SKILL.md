@@ -95,8 +95,9 @@ after an explicit yes (see *Building the package*).
    mutating `gcloud` command unless the user explicitly asks in the current turn.
    Read-only helpers (`gcloud ... list/describe`, `scripts/check_prereqs.sh`) are fine.
 4. **Use the bundled templates** in `assets/templates/` verbatim (stored as `.txt` so the
-   Gemini app / Enterprise accept them). Only `terraform.tfvars`, README placeholders and
-   the SSH key are generated. Never invent Terraform, never add intercept resources.
+   Gemini app / Enterprise accept them). Only `terraform.tfvars`, `answers.json` and the
+   SSH key are generated. Never invent Terraform, never add intercept resources. The
+   package has no README - point the user to the project README for the full guide.
 5. **Be explicit** about anything you could not verify (zone count, existing firewall
    policy, image availability) and give the user the command to check it.
 
@@ -135,8 +136,8 @@ Output each file in its own fenced code block, preceded by its path, in this ord
 4. `consumer/main.tf`, `consumer/variables.tf`, `consumer/outputs.tf` - verbatim.
 5. `consumer/terraform.tfvars` - from the answers; omit `deployment_group` when scope is
    `both` (`deploy.sh` wires it from the producer output).
-6. `deploy.sh`, `destroy.sh`, `.gitignore` (from `gitignore.txt`), `README.md` (fill the
-   `__PLACEHOLDERS__`) and `POST-DEPLOY-ATP-PLUS.md` (= `references/atp-plus-fvp.md`).
+6. `deploy.sh`, `destroy.sh`, `.gitignore` (from `gitignore.txt`) and
+   `POST-DEPLOY-ATP-PLUS.md` (= `references/atp-plus-fvp.md`).
 
 Tell the user to run `chmod +x deploy.sh destroy.sh` before `./deploy.sh plan`.
 
