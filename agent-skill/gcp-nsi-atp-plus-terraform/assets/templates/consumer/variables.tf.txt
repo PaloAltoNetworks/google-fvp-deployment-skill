@@ -1,0 +1,97 @@
+variable "project_id" {
+  description = "The deployment project ID."
+  type        = string
+}
+
+variable "region" {
+  description = "The region for the deployment."
+  default     = "us-west1"
+  type        = string
+}
+
+variable "prefix" {
+  description = "A unique string to prepend to each created resource."
+  type        = string
+  default     = ""
+}
+
+variable "consumer_networks" {
+  description = "EXISTING VPC networks to inspect. Each entry is a network name in var.project_id (e.g. \"prod-vpc\") or a full network path / self-link (e.g. \"projects/<project>/global/networks/<name>\"). One endpoint group association (and, when a new firewall policy is created, one policy association) is created per network. Network names must be unique."
+  type        = list(string)
+
+  validation {
+    condition     = length(var.consumer_networks) > 0
+    error_message = "consumer_networks must contain at least one existing VPC network."
+  }
+}
+
+variable "mirroring_mode" {
+  description = "Out-of-band (packet mirroring) is the only supported mode, so this must be true. In-line (packet intercept) requires a detailed assessment by your Palo Alto Networks account team."
+  type        = bool
+  default     = true
+
+  validation {
+    condition     = var.mirroring_mode
+    error_message = "Only out-of-band (packet mirroring) is supported. In-line (packet intercept) requires a detailed assessment - please contact your Palo Alto Networks account team."
+  }
+}
+
+variable "existing_firewall_policy" {
+  description = "Name of an EXISTING global network firewall policy (in var.project_id) that is already associated with the consumer networks. When set, the NSI rules are added to it and no new policy/association is created. When empty, a new policy is created and associated with every network in consumer_networks (a network can only have ONE global network firewall policy)."
+  type        = string
+  default     = ""
+}
+
+variable "rule_priority_ingress" {
+  description = "Priority of the NSI INGRESS rule inside the firewall policy. Must be unique within the policy."
+  type        = number
+  default     = 10
+}
+
+variable "rule_priority_egress" {
+  description = "Priority of the NSI EGRESS rule inside the firewall policy. Must be unique within the policy."
+  type        = number
+  default     = 11
+}
+
+variable "inspect_ingress_src_ranges" {
+  description = "Source CIDRs whose INGRESS traffic is mirrored to the producer."
+  type        = list(string)
+  default     = ["0.0.0.0/0"]
+}
+
+variable "inspect_egress_dest_ranges" {
+  description = "Destination CIDRs whose EGRESS traffic is mirrored to the producer."
+  type        = list(string)
+  default     = ["0.0.0.0/0"]
+}
+
+variable "endpoint_association_ids" {
+  description = "Optional map of network name => endpoint group association ID, to override the default \"<prefix>-epg-assoc-<network>\"."
+  type        = map(string)
+  default     = {}
+}
+
+variable "policy_association_names" {
+  description = "Optional map of network name => firewall policy association name, to override the default \"<prefix>-policy-assoc-<network>\"."
+  type        = map(string)
+  default     = {}
+}
+
+variable "producer_project_id" {
+  description = "Project ID of the producer environment."
+  type        = string
+  default     = ""
+}
+
+variable "deployment_group_id" {
+  description = "Deployment Group ID from the producer project. Only used when deployment_group is empty."
+  type        = string
+  default     = "deployment-group"
+}
+
+variable "deployment_group" {
+  description = "Full resource path of the producer's deployment group, e.g. projects/<producer-project>/locations/global/mirroringDeploymentGroups/<name>. This matches the $DEPLOYMENT_GROUP value exported by the producer `terraform output`. When set (e.g. via TF_VAR_deployment_group), it is used directly and producer_project_id / deployment_group_id / prefix are ignored for the endpoint group reference."
+  type        = string
+  default     = ""
+}

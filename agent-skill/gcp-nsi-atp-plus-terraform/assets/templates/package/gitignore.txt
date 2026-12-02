@@ -1,0 +1,13 @@
+.DS_Store
+*.log
+.terraform/
+.terraform.lock.hcl
+.terraform.tfstate.lock.info
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+# Private SSH key for the firewall admin user - never commit
+keys/
+# BYOL authcodes
+producer/bootstrap_files/authcodes
