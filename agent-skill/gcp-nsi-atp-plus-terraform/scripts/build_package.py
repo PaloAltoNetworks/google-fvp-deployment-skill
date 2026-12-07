@@ -31,10 +31,10 @@ SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEMPLATES = os.path.join(SKILL_DIR, "assets", "templates")
 REFERENCES = os.path.join(SKILL_DIR, "references")
 
-DEFAULT_IMAGE = "vmseries-flex-bundle2-1114"
-INTERCEPT_MESSAGE = ("In-line (packet intercept) inspection is not supported by this package. It "
-                     "requires a detailed assessment - please reach out to your Palo Alto Networks "
-                     "account team. This package deploys out-of-band (packet mirroring) only.")
+DEFAULT_IMAGE = "vmseries-flex-bundle2-1223"
+MODES = ("mirroring", "inline")
+INLINE_ALIASES = ("inline", "in-line", "intercept", "in-band", "packet-intercept")
+MIRROR_ALIASES = ("mirroring", "mirror", "out-of-band", "oob", "packet-mirroring")
 SPILLOVER_MODES = (
     "ZONAL_AFFINITY_DISABLED",
     "ZONAL_AFFINITY_STAY_WITHIN_ZONE",
@@ -43,7 +43,7 @@ SPILLOVER_MODES = (
 
 EXAMPLE = {
     "scope": "both",
-    "mirroring_mode": True,
+    "inspection_mode": "mirroring",
     "prefix": "nsi",
     "region": "us-west1",
     "zone_count": 3,
@@ -62,6 +62,16 @@ EXAMPLE = {
         "zonal_affinity_spillover_ratio": 0.8,
         "ssh_public_key_path": "",
         "authcodes_file": "",
+    },
+    "decryption": {
+        "ssl_forward_proxy": False,
+        "root_ca": "local",
+        "cas_create_pool": True,
+        "cas_pool_name": "",
+        "cas_location": "",
+        "cert_lifetime_days": 365,
+        "ca_common_name": "NGFW Forward Trust CA",
+        "organization": "Palo Alto Networks POC",
     },
     "consumer": {
         "project_id": "my-consumer-project",
@@ -188,6 +198,61 @@ def _validate_producer(a, p, warnings):
 
 
 
+def _validate_decryption(a, d, warnings):
+    """SSL Forward Proxy (in-line only). The forward-trust CA is signed by a local root
+    (Terraform tls provider, default, no cost) or by Certificate Authority Service."""
+    d["ssl_forward_proxy"] = bool(d.get("ssl_forward_proxy", False))
+    if d["ssl_forward_proxy"] and a["mirroring_mode"]:
+        raise AnswerError("decryption.ssl_forward_proxy needs inspection_mode = inline: with packet "
+                          "mirroring the firewall only sees a copy of the traffic and cannot decrypt it")
+    if d["ssl_forward_proxy"] and a["scope"] == "consumer":
+        raise AnswerError("decryption is configured on the producer firewalls - use scope both or producer")
+    d["root_ca"] = str(d.get("root_ca") or "local").strip().lower()
+    if d["root_ca"] not in ("local", "cas"):
+        raise AnswerError("decryption.root_ca must be local (Terraform-generated root, no cost) or cas "
+                          "(Google Certificate Authority Service)")
+    d["cas_create_pool"] = bool(d.get("cas_create_pool", True))
+    d["cas_pool_name"] = (d.get("cas_pool_name") or "").strip()
+    d["cas_location"] = (d.get("cas_location") or "").strip()
+    d["cert_lifetime_days"] = int(d.get("cert_lifetime_days", 365))
+    d["ca_common_name"] = (d.get("ca_common_name") or "NGFW Forward Trust CA").strip()
+    d["organization"] = (d.get("organization") or "Palo Alto Networks POC").strip()
+    if not d["ssl_forward_proxy"]:
+        return
+    if not 30 <= d["cert_lifetime_days"] <= 1825:
+        raise AnswerError("decryption.cert_lifetime_days must be between 30 and 1825")
+    for k in ("ca_common_name", "organization"):
+        if not 1 <= len(d[k]) <= 64:
+            raise AnswerError("decryption.%s must be 1-64 characters" % k)
+    if d["root_ca"] == "cas":
+        if not d["cas_create_pool"] and not d["cas_pool_name"]:
+            raise AnswerError("decryption.cas_create_pool = false needs decryption.cas_pool_name "
+                              "(an existing ENTERPRISE CA pool that may issue CA certificates)")
+        if d["cas_pool_name"] and not re.match(r"^[a-zA-Z0-9_-]{1,63}$", d["cas_pool_name"]):
+            raise AnswerError("decryption.cas_pool_name %r is not a valid CA pool ID" % d["cas_pool_name"])
+        if d["cas_location"] and not re.match(r"^[a-z]+-[a-z]+[0-9]+$", d["cas_location"]):
+            raise AnswerError("decryption.cas_location %r is not a region" % d["cas_location"])
+        if d["cas_create_pool"]:
+            warnings.append("SSL decryption (root_ca = cas) creates a Certificate Authority Service "
+                            "ENTERPRISE CA pool + root CA: listed at US$200 per CA per month plus US$0.50 "
+                            "per certificate (check current pricing / your billing SKU). The CA is billed "
+                            "while it exists - disabling it does NOT stop billing; ./destroy.sh deletes it "
+                            "immediately. Use root_ca = local for a no-cost POC.")
+        else:
+            warnings.append("Existing CA pool %r must be ENTERPRISE tier and its issuance policy must allow "
+                            "CA certificates (is_ca, path length 0)." % d["cas_pool_name"])
+        warnings.append("SSL decryption: the forward-trust private key is in the bootstrap bucket and the "
+                        "local Terraform state - keep both private.")
+    else:
+        warnings.append("SSL decryption (root_ca = local): Terraform generates the root CA on this laptop "
+                        "(no cost). The ROOT private key and the forward-trust key live in "
+                        "producer/terraform.tfstate (and the forward-trust key in the bootstrap bucket) - "
+                        "anyone with the state file can mint certificates your workloads trust.")
+    warnings.append("SSL decryption: install keys/ngfw-decrypt-root-ca.pem (written by deploy.sh) in the "
+                    "trust store of every inspected workload, or decrypted HTTPS fails with certificate "
+                    "errors. Destroy + redeploy creates a NEW root CA.")
+
+
 def _validate_consumer(a, c, warnings):
     _project(_req(c, "project_id", "consumer"), "consumer.project_id")
     nets = c.get("consumer_networks") or []
@@ -218,12 +283,17 @@ def _validate_consumer(a, c, warnings):
         raise AnswerError("scope = consumer needs consumer.deployment_group (the producer's "
                           "$DEPLOYMENT_GROUP path)")
     if dg:
-        if "/interceptDeploymentGroups/" in dg:
-            raise AnswerError(INTERCEPT_MESSAGE)
-        if not re.match(r"^projects/[^/]+/locations/global/mirroringDeploymentGroups/[^/]+$", dg):
-            raise AnswerError("consumer.deployment_group must look like "
-                              "projects/<producer-project>/locations/global/mirroringDeploymentGroups/<name>")
+        coll = "mirroringDeploymentGroups" if a["mirroring_mode"] else "interceptDeploymentGroups"
+        if not re.match(r"^projects/[^/]+/locations/global/%s/[^/]+$" % coll, dg):
+            raise AnswerError("consumer.deployment_group must look like projects/<producer-project>/"
+                              "locations/global/%s/<name> for inspection_mode = %s (producer and "
+                              "consumer must use the same mode)" % (coll, a["inspection_mode"]))
     c["deployment_group"] = dg
+    if not a["mirroring_mode"]:
+        warnings.append("In-line: the NSI rules (priorities %d/%d) are evaluated in the SAME order as "
+                        "your existing allow/deny rules in the firewall policy - a lower number wins. "
+                        "Check the policy before applying." % (c["rule_priority_ingress"],
+                                                               c["rule_priority_egress"]))
     if c["existing_firewall_policy"]:
         warnings.append("NSI rules will be added to the existing policy %r - make sure priorities "
                         "%d/%d are free in it." % (c["existing_firewall_policy"],
@@ -240,12 +310,22 @@ def validate(a):
         raise AnswerError("scope must be one of both / producer / consumer")
     a["scope"] = scope
 
-    # Out-of-band (packet mirroring) is the only supported mode.
-    mode = str(a.get("inspection_mode", "")).lower()
-    if a.get("mirroring_mode") is False or mode in ("intercept", "inline", "in-line", "in-band"):
-        raise AnswerError(INTERCEPT_MESSAGE)
-    a.pop("inspection_mode", None)
-    a["mirroring_mode"] = True
+    # Inspection mode: "mirroring" (out-of-band, default) or "inline" (packet intercept).
+    # Legacy answers files may carry only mirroring_mode (bool).
+    mode = str(a.get("inspection_mode") or "").strip().lower()
+    if not mode:
+        mode = "mirroring" if a.get("mirroring_mode", True) is not False else "inline"
+    if mode in INLINE_ALIASES:
+        mode = "inline"
+    elif mode in MIRROR_ALIASES:
+        mode = "mirroring"
+    else:
+        raise AnswerError("inspection_mode must be one of %s" % " / ".join(MODES))
+    if "mirroring_mode" in a and bool(a["mirroring_mode"]) != (mode == "mirroring"):
+        raise AnswerError("inspection_mode = %s contradicts mirroring_mode = %s - remove mirroring_mode"
+                          % (mode, a["mirroring_mode"]))
+    a["inspection_mode"] = mode
+    a["mirroring_mode"] = mode == "mirroring"
 
     # Project-level only: organization / folder scoped resources are not used.
     for where in (a, a.get("producer") or {}, a.get("consumer") or {}):
@@ -267,16 +347,23 @@ def validate(a):
 
     if scope in ("both", "producer"):
         _validate_producer(a, a.setdefault("producer", {}), warnings)
+    _validate_decryption(a, a.setdefault("decryption", {}), warnings)
     if scope in ("both", "consumer"):
         _validate_consumer(a, a.setdefault("consumer", {}), warnings)
 
     if scope == "both" and a["producer"]["project_id"] != a["consumer"]["project_id"]:
         warnings.append("Producer and consumer are in different projects: the identity running "
-                        "the consumer needs roles/networksecurity.mirroringDeploymentUser on the "
-                        "producer project.")
+                        "the consumer needs roles/networksecurity.%sDeploymentUser on the producer "
+                        "project." % ("mirroring" if a["mirroring_mode"] else "intercept"))
 
-    warnings.append("Out-of-band (packet mirroring): the firewalls inspect a COPY of the traffic, "
-                    "so ATP Plus / FVP detect and alert but cannot block.")
+    if a["mirroring_mode"]:
+        warnings.append("Out-of-band (packet mirroring): the firewalls inspect a COPY of the traffic, "
+                        "so ATP Plus / FVP detect and alert but cannot block, and SSL decryption is "
+                        "not possible.")
+    else:
+        warnings.append("In-line (packet intercept): traffic flows THROUGH the firewalls - they can "
+                        "block, and inspected traffic depends on healthy firewalls. Test in a "
+                        "non-production network first.")
     a.setdefault("atp_plus", {})
     if scope in ("both", "producer"):
         warnings.append("Firewalls boot with a full bootstrap.xml (loopbacks on the internal LB "
@@ -332,7 +419,7 @@ def write(path, content, executable=False):
 
 def _producer_files(a):
     p, files = a["producer"], {}
-    for name in ("main.tf", "variables.tf", "outputs.tf"):
+    for name in ("main.tf", "variables.tf", "outputs.tf", "decryption.tf"):
         files["producer/" + name] = (read(os.path.join(TEMPLATES, "producer", name + ".txt")), False)
     bs = os.path.join(TEMPLATES, "producer", "bootstrap_files")
     files["producer/bootstrap_files/init-cfg.txt"] = (read(os.path.join(bs, "init-cfg.txt")), False)
@@ -365,8 +452,27 @@ def _producer_files(a):
          ("subnet_cidr_data", p["subnet_cidr_data"]),
          ("mirroring_mode", a["mirroring_mode"]),
          ("zonal_affinity_spillover", p["zonal_affinity_spillover"]),
-         ("zonal_affinity_spillover_ratio", p["zonal_affinity_spillover_ratio"])]), False)
+         ("zonal_affinity_spillover_ratio", p["zonal_affinity_spillover_ratio"])]
+        + _decryption_items(a)), False)
     return files
+
+
+def _decryption_items(a):
+    d = a.get("decryption") or {}
+    if not d.get("ssl_forward_proxy"):
+        return [("ssl_decryption", False)]
+    items = [("ssl_decryption", True),
+             ("decrypt_root", d["root_ca"]),
+             ("decrypt_cert_lifetime_days", d["cert_lifetime_days"]),
+             ("decrypt_ca_common_name", d["ca_common_name"]),
+             ("decrypt_organization", d["organization"])]
+    if d["root_ca"] == "cas":
+        items.append(("cas_create_pool", d["cas_create_pool"]))
+        if d["cas_pool_name"]:
+            items.append(("cas_pool_name", d["cas_pool_name"]))
+        if d["cas_location"]:
+            items.append(("cas_location", d["cas_location"]))
+    return items
 
 
 def _consumer_files(a):

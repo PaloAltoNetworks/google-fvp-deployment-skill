@@ -51,12 +51,15 @@ Each step links to the Palo Alto Networks documentation for the exact screens.
       or clone a profile, open the **Frontier Virtual Patching** tab and enable it. Attach
       the profile (or a profile group) to the security policy rule(s) that match the
       inspected traffic, then **Commit**.
-- [ ] **8. NSI-specific policy** - with packet mirroring the firewall receives a GENEVE-
-      encapsulated **copy** of the traffic on the dataplane interface (`geneve-inspect`
-      must stay enabled in `init-cfg.txt`); make sure the security rule(s) covering that
-      zone reference the Vulnerability Protection profile. Out-of-band inspection
-      **detects and alerts** - it cannot block. For in-line (packet intercept) blocking,
-      contact your Palo Alto Networks account team for a detailed assessment.
+- [ ] **8. NSI-specific policy** - the firewall receives GENEVE-encapsulated traffic on the
+      dataplane interface (`geneve-inspect` must stay enabled in `init-cfg.txt`); make sure
+      the security rule(s) covering the `data` zone (`data-allow` from `bootstrap.xml`)
+      reference the Vulnerability Protection profile.
+      * **Mirroring:** the firewall inspects a **copy** - it **detects and alerts** only.
+      * **In-line:** the firewall can **block**. FVP and other threat profiles see inside
+        HTTPS only when **SSL Forward Proxy** is enabled (`decryption.ssl_forward_proxy`)
+        and the workloads trust the decryption root CA (`keys/ngfw-decrypt-root-ca.pem`). Check
+        decrypted sessions in *Monitor > Logs > Decryption*.
 - [ ] **9. View threat events** - *Monitor > Logs > Threat* (filter on the FVP threat
       category / cloud report ID).
 - [ ] **10. Fetch the cloud report via Threat Vault API** - needs a **Threat Vault API key**

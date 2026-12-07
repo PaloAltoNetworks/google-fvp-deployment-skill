@@ -23,6 +23,11 @@ fi
 if command -v gcloud >/dev/null 2>&1; then ok "gcloud $(gcloud version 2>/dev/null | head -1 | awk '{print $NF}')"
 else bad "gcloud not found (brew install --cask google-cloud-sdk)"; fi
 command -v ssh-keygen >/dev/null 2>&1 && ok "ssh-keygen" || bad "ssh-keygen not found"
+if command -v openssl >/dev/null 2>&1 && printf 'x' | openssl passwd -5 -stdin >/dev/null 2>&1; then
+  ok "openssl (passwd -5 for the firewall admin password hash)"
+else
+  bad "openssl with 'passwd -5' (OpenSSL 1.1.1+) not found - deploy.sh needs it"
+fi
 command -v python3 >/dev/null 2>&1 && ok "python3 $(python3 -c 'import platform; print(platform.python_version())')" \
   || warn "python3 not found (only needed to rebuild the package)"
 
@@ -53,8 +58,9 @@ check_project() {  # check_project <project> <label> <apis...>
 }
 
 if command -v gcloud >/dev/null 2>&1; then
+  # privateca is only needed for in-line + SSL decryption with root_ca = cas (deploy.sh enables it then).
   check_project "$PRODUCER" "Producer" compute.googleapis.com iam.googleapis.com storage.googleapis.com \
-    monitoring.googleapis.com networksecurity.googleapis.com
+    monitoring.googleapis.com networksecurity.googleapis.com privateca.googleapis.com
   check_project "$CONSUMER" "Consumer" compute.googleapis.com networksecurity.googleapis.com
 fi
 

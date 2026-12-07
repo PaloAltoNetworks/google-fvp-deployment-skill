@@ -7,7 +7,8 @@ export DATA_SUBNET=${google_compute_subnetwork.data.name}
 export REGION=${var.region}
 export ZONE=${data.google_compute_zones.available.names[0]}
 export BACKEND_SERVICE=${google_compute_region_backend_service.main.self_link}
-export DEPLOYMENT_GROUP=${google_network_security_mirroring_deployment_group.main.id}
+export DEPLOYMENT_GROUP=${local.deployment_group_id}
+export INSPECTION_MODE=${var.mirroring_mode ? "mirroring" : "intercept"}
 
 export TF_VAR_producer_project_id="$PRODUCER_PROJECT"
 export TF_VAR_deployment_group="$DEPLOYMENT_GROUP"
@@ -39,5 +40,7 @@ output "ngfw_bootstrap" {
     backend_service   = google_compute_region_backend_service.main.name
     instance_group    = google_compute_region_instance_group_manager.main.name
     forwarding_prefix = "${local.prefix}panw-lb-rule-"
+    mode              = var.mirroring_mode ? "mirroring" : "intercept"
+    ssl_decryption    = local.ssl_decryption ? "enabled" : "disabled"
   }
 }

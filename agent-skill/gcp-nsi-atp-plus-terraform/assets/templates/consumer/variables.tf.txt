@@ -26,14 +26,9 @@ variable "consumer_networks" {
 }
 
 variable "mirroring_mode" {
-  description = "Out-of-band (packet mirroring) is the only supported mode, so this must be true. In-line (packet intercept) requires a detailed assessment by your Palo Alto Networks account team."
+  description = "Must match the producer. true = out-of-band (packet mirroring rules, action mirror: a COPY is inspected). false = in-line (firewall policy rules, action apply_security_profile_group: traffic is steered THROUGH the firewalls and can be blocked / decrypted)."
   type        = bool
   default     = true
-
-  validation {
-    condition     = var.mirroring_mode
-    error_message = "Only out-of-band (packet mirroring) is supported. In-line (packet intercept) requires a detailed assessment - please contact your Palo Alto Networks account team."
-  }
 }
 
 variable "existing_firewall_policy" {
@@ -91,7 +86,7 @@ variable "deployment_group_id" {
 }
 
 variable "deployment_group" {
-  description = "Full resource path of the producer's deployment group, e.g. projects/<producer-project>/locations/global/mirroringDeploymentGroups/<name>. This matches the $DEPLOYMENT_GROUP value exported by the producer `terraform output`. When set (e.g. via TF_VAR_deployment_group), it is used directly and producer_project_id / deployment_group_id / prefix are ignored for the endpoint group reference."
+  description = "Full resource path of the producer's deployment group: projects/<producer-project>/locations/global/mirroringDeploymentGroups/<name> (mirroring) or .../interceptDeploymentGroups/<name> (in-line). This matches the $DEPLOYMENT_GROUP value exported by the producer `terraform output`. When set (e.g. via TF_VAR_deployment_group), it is used directly and producer_project_id / deployment_group_id / prefix are ignored for the endpoint group reference."
   type        = string
   default     = ""
 }

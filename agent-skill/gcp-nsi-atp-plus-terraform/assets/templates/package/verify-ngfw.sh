@@ -10,8 +10,10 @@
 #   1. expected loopbacks  - terraform output ngfw_loopbacks (what bootstrap.xml was rendered with)
 #   2. actual LB IPs       - terraform output forwarding_rule_ips, else gcloud forwarding-rules list
 #   3. uploaded file       - gs://<bucket>/config/bootstrap.xml contains those IPs + gateway
+#   2b. inspection mode    - intercept / mirroring deployment group; with SSL decryption:
+#                            forward-trust CA chains to the root CA, expiry, decryption rule
 #   4. LB backend health   - gcloud compute backend-services get-health
-#   5. (--ssh) on each firewall: show interface / routes (read-only commands)
+#   5. (--ssh) on each firewall: show interface / routes / ssl-decrypt (read-only commands)
 #
 # Usage:
 #   ./verify-ngfw.sh                 all checks (run 10-15 min after apply)
@@ -147,7 +149,71 @@ else
       if printf '%s' "$XML" | grep -q "<ip-address>$GATEWAY</ip-address>"; then ok "default route via $GATEWAY"
       else bad "default route next hop $GATEWAY not found"; fi
     fi
+    # Every rule needs a uuid, or PAN-OS 11.1 rejects every later commit.
+    if command -v python3 >/dev/null; then
+      noid="$(printf '%s' "$XML" | python3 -c '
+import sys, xml.etree.ElementTree as ET
+r = ET.fromstring(sys.stdin.read())
+print(" ".join(e.get("name") for e in r.findall(".//rulebase/*/rules/entry") if not e.get("uuid")))' 2>/dev/null)"
+      if [ -z "$noid" ]; then ok "all rules carry a uuid"; else bad "rules without uuid (later commits will fail): $noid"; fi
+    fi
   fi
+fi
+
+# ---------------------------------------------------------------------- 2b. NSI mode + SSL decryption
+MODE="$(jget mode)"
+[ -n "$MODE" ] || MODE="$( [ -n "$XML" ] && printf '%s' "$XML" | grep -q '<ssl-decrypt>' && echo intercept || echo unknown)"
+hdr "2b. Inspection mode / SSL decryption"
+# gcloud may print bare names or full paths: compare the last path segment exactly.
+dg_find() {
+  gcloud network-security "$1" list --location=global --project "$PROJECT" --format='value(name)' 2>/dev/null \
+    | awk -F/ -v want="${P}deployment-group" '$NF == want {print $NF; exit}'
+}
+DG_INT="$(dg_find intercept-deployment-groups)"
+DG_MIR="$(dg_find mirroring-deployment-groups)"
+if [ -n "$DG_INT" ]; then
+  ok "in-line (packet intercept): ${DG_INT##*/}"
+  MODE=intercept
+elif [ -n "$DG_MIR" ]; then
+  ok "out-of-band (packet mirroring): ${DG_MIR##*/}"
+  MODE=mirroring
+else
+  note "no ${P}deployment-group found (gcloud network-security ... needs a recent gcloud)"
+fi
+if [ -n "$XML" ] && printf '%s' "$XML" | grep -q '<ssl-decrypt>'; then
+  [ "$MODE" = "mirroring" ] && bad "bootstrap.xml enables SSL decryption but the deployment is packet MIRRORING (cannot decrypt a copy)"
+  # Check the forward-trust certificate against the root CA carried in the same file.
+  # Only certificates are extracted - private keys are never written or printed.
+  printf '%s' "$XML" | python3 -c '
+import sys, subprocess, tempfile, os, xml.etree.ElementTree as ET
+r = ET.fromstring(sys.stdin.read())
+c = {e.get("name"): e for e in r.findall("./shared/certificate/entry")}
+def ok(m): print("  \033[1;32m[OK]\033[0m   " + m)
+def bad(m): print("  \033[1;31m[FAIL]\033[0m " + m); sys.exit(3)
+for n in ("decrypt-root-ca", "ngfw-forward-trust", "ngfw-forward-untrust"):
+    if n not in c: bad("certificate " + n + " missing")
+if c["decrypt-root-ca"].find("private-key") is not None: bad("decrypt-root-ca must not carry a private key")
+for n in ("ngfw-forward-trust", "ngfw-forward-untrust"):
+    if c[n].find("private-key") is None: bad(n + " has no private key")
+d = tempfile.mkdtemp()
+root = os.path.join(d, "root.pem"); ft = os.path.join(d, "ft.pem")
+open(root, "w").write(c["decrypt-root-ca"].findtext("public-key"))
+open(ft, "w").write(c["ngfw-forward-trust"].findtext("public-key"))
+v = subprocess.run(["openssl", "verify", "-CAfile", root, ft], capture_output=True, text=True)
+if v.returncode != 0: bad("forward-trust does not chain to the root CA: " + (v.stderr or v.stdout).strip()[:200])
+ok("forward-trust CA chains to the root CA")
+end = subprocess.run(["openssl", "x509", "-in", ft, "-noout", "-enddate"], capture_output=True, text=True).stdout.strip()
+ok("forward-trust " + end.replace("notAfter=", "valid until "))
+if subprocess.run(["openssl", "x509", "-in", ft, "-noout", "-checkend", str(30 * 86400)]).returncode != 0:
+    print("  \033[1;33m[INFO]\033[0m forward-trust expires within 30 days - re-apply and replace the firewalls")
+rules = r.findall(".//rulebase/decryption/rules/entry")
+if not rules or rules[0].find("type/ssl-forward-proxy") is None: bad("no ssl-forward-proxy decryption rule")
+state = "DISABLED" if rules[0].findtext("disabled") == "yes" else "enabled"
+ok("decryption rule %s (%s)" % (rules[0].get("name"), state))
+' || FAIL=$((FAIL + 1))
+  note "workloads must trust the root CA (keys/ngfw-decrypt-root-ca.pem): terraform -chdir=producer output -json decryption (root_ca_pem)"
+elif [ "$MODE" = "intercept" ]; then
+  note "in-line without SSL decryption (ssl_decryption = false)"
 fi
 # ---------------------------------------------------------------------- 3. firewalls
 hdr "3. Firewalls"
@@ -213,7 +279,8 @@ if [ "$DO_SSH" = 1 ]; then
       echo "  --- $name ($host)"
       # PAN-OS reads CLI commands from stdin; operational 'show' commands only.
       out="$(printf '%s\n' 'set cli pager off' 'show interface logical' \
-                'show advanced-routing route' 'show system info' 'exit' \
+                'show advanced-routing route' 'show system info' \
+                'show system setting ssl-decrypt certificate' 'exit' \
         | ssh -i "$SSH_KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
               -o ConnectTimeout=15 -T "admin@$host" 2>&1 || true)"
       if [ -z "$out" ]; then bad "$name: no SSH output (key, mgmt firewall rule, or still booting?)"; continue; fi

@@ -7,7 +7,9 @@
 *.tfstate.*
 *.tfplan
 crash.log
-# Private SSH key for the firewall admin user - never commit
+# Private SSH key, admin password and exported CA certificates - never commit
 keys/
+# Terraform state holds the SSL forward-trust private key when decryption is enabled
+terraform.tfstate*
 # BYOL authcodes
 producer/bootstrap_files/authcodes

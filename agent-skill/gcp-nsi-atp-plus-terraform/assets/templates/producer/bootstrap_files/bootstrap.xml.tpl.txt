@@ -1,6 +1,9 @@
 <?xml version="1.0"?>
 <!--
-  VM-Series bootstrap.xml for NSI (out-of-band packet mirroring) - Terraform template.
+  VM-Series bootstrap.xml for NSI (packet mirroring or packet intercept) - Terraform template.
+  With decrypt != null (in-line + ssl_decryption) it also carries the forward-trust CA
+  (signed by the local or CAS root), the forward-untrust CA, the root CA and an enabled SSL Forward
+  Proxy decryption rule (data -> data, service-https).
   producer/main.tf renders it with templatefile() and uploads it to
   gs://<bootstrap-bucket>/config/bootstrap.xml BEFORE the firewall instance group exists,
   so every firewall (including ones the autoscaler adds later) boots fully configured.
@@ -17,6 +20,17 @@
 
   Routing uses the Advanced Routing Engine (logical-router) because init-cfg.txt enables
   plugin-op-commands=advance-routing:enable.
+
+  Every rulebase <entry> MUST carry a uuid attribute: PAN-OS 11.1 boots without it but then
+  rejects EVERY later commit ("Validation Error: no UUID found for rule ..."). Fixed UUIDs
+  keep all firewalls in the group identical. Verified on PAN-OS 11.1.4.
+-->
+<!--
+  Verified on PAN-OS 11.1.4 (step-0 test, see references/troubleshooting.md):
+    * a certificate's private key element may be given as PLAIN PEM in config; PAN-OS
+      encrypts it with the master key on commit (stored as -AQ==...) and the key works
+      (PKCS12 export).
+    * a -AQ== value encrypted on another VM-Series (default master key) also works.
 -->
 <config version="${config_version}" urldb="paloaltonetworks">
   <mgt-config>
@@ -92,6 +106,46 @@
         <scheduled>yes</scheduled>
       </report>
     </botnet>
+%{ if decrypt != null ~}
+    <certificate>
+      <entry name="decrypt-root-ca">
+        <common-name>decrypt-root-ca</common-name>
+        <algorithm>RSA</algorithm>
+        <ca>yes</ca>
+        <public-key>${trimspace(replace(replace(decrypt.root_ca_pem, "&", "&amp;"), "<", "&lt;"))}
+</public-key>
+      </entry>
+      <entry name="ngfw-forward-trust">
+        <common-name>${replace(replace(decrypt.trust_cn, "&", "&amp;"), "<", "&lt;")}</common-name>
+        <algorithm>RSA</algorithm>
+        <ca>yes</ca>
+        <public-key>${trimspace(decrypt.trust_cert_pem)}
+</public-key>
+        <private-key>${trimspace(decrypt.trust_key_pem)}
+</private-key>
+      </entry>
+      <entry name="ngfw-forward-untrust">
+        <common-name>ngfw-forward-untrust</common-name>
+        <algorithm>RSA</algorithm>
+        <ca>yes</ca>
+        <public-key>${trimspace(decrypt.untrust_cert_pem)}
+</public-key>
+        <private-key>${trimspace(decrypt.untrust_key_pem)}
+</private-key>
+      </entry>
+    </certificate>
+    <ssl-decrypt>
+      <forward-trust-certificate>
+        <rsa>ngfw-forward-trust</rsa>
+      </forward-trust-certificate>
+      <forward-untrust-certificate>
+        <rsa>ngfw-forward-untrust</rsa>
+      </forward-untrust-certificate>
+      <trusted-root-CA>
+        <member>decrypt-root-ca</member>
+      </trusted-root-CA>
+    </ssl-decrypt>
+%{ endif ~}
   </shared>
   <devices>
     <entry name="localhost.localdomain">
@@ -407,7 +461,7 @@
           <rulebase>
             <security>
               <rules>
-                <entry name="gcp-lb-check-allow">
+                <entry name="gcp-lb-check-allow" uuid="eec0881d-b52c-45cd-b178-4a390941d2bc">
                   <from>
                     <member>any</member>
                   </from>
@@ -442,7 +496,7 @@
                   <log-start>no</log-start>
                   <log-end>no</log-end>
                 </entry>
-                <entry name="data-allow">
+                <entry name="data-allow" uuid="17614a29-b39f-4273-95d6-32bc535ac73f">
                   <from>
                     <member>data</member>
                   </from>
@@ -495,6 +549,45 @@
                 </entry>
               </rules>
             </security>
+%{ if decrypt != null ~}
+            <decryption>
+              <rules>
+                <entry name="decryption" uuid="6ab6271d-e709-4e69-a34d-578caf0dc97e">
+                  <type>
+                    <ssl-forward-proxy/>
+                  </type>
+                  <category>
+                    <member>any</member>
+                  </category>
+                  <service>
+                    <member>service-https</member>
+                  </service>
+                  <from>
+                    <member>data</member>
+                  </from>
+                  <to>
+                    <member>data</member>
+                  </to>
+                  <source>
+                    <member>any</member>
+                  </source>
+                  <destination>
+                    <member>any</member>
+                  </destination>
+                  <source-user>
+                    <member>any</member>
+                  </source-user>
+                  <source-hip>
+                    <member>any</member>
+                  </source-hip>
+                  <destination-hip>
+                    <member>any</member>
+                  </destination-hip>
+                  <action>decrypt</action>
+                </entry>
+              </rules>
+            </decryption>
+%{ endif ~}
             <default-security-rules>
               <rules/>
             </default-security-rules>

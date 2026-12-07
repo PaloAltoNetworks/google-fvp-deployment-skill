@@ -98,9 +98,14 @@ producer() {
   local mode="$1" project
   has_producer || return 0
   project="$(tfvar "$ROOT/producer" project_id)"
-  [ "$mode" = "apply" ] && enable_apis "$project" compute.googleapis.com iam.googleapis.com \
-    storage.googleapis.com monitoring.googleapis.com networksecurity.googleapis.com \
-    cloudresourcemanager.googleapis.com
+  local apis=(compute.googleapis.com iam.googleapis.com storage.googleapis.com
+    monitoring.googleapis.com networksecurity.googleapis.com cloudresourcemanager.googleapis.com)
+  # SSL Forward Proxy with root_ca = cas: the forward-trust CA is issued by Certificate
+  # Authority Service. root_ca = local needs no extra API (Terraform signs it locally).
+  grep -Eq '^[[:space:]]*ssl_decryption[[:space:]]*=[[:space:]]*true' "$ROOT/producer/terraform.tfvars" \
+    && grep -Eq '^[[:space:]]*decrypt_root[[:space:]]*=[[:space:]]*"cas"' "$ROOT/producer/terraform.tfvars" \
+    && apis+=(privateca.googleapis.com)
+  [ "$mode" = "apply" ] && enable_apis "$project" "${apis[@]}"
   ensure_ssh_key
   ensure_admin_password
   run_stage "$ROOT/producer" "$mode"
@@ -141,6 +146,14 @@ consumer() {
     die "Producer outputs not found. Apply the producer first: ./deploy.sh producer"
   fi
   [ "$mode" = "apply" ] && enable_apis "$project" compute.googleapis.com networksecurity.googleapis.com
+  # Producer and consumer must use the same inspection mode.
+  if [ -n "${INSPECTION_MODE:-}" ]; then
+    local cm
+    cm="$(sed -n 's/^[[:space:]]*mirroring_mode[[:space:]]*=[[:space:]]*\([a-z]*\).*/\1/p' "$ROOT/consumer/terraform.tfvars" | head -1)"
+    if { [ "$INSPECTION_MODE" = "intercept" ] && [ "$cm" = "true" ]; } || { [ "$INSPECTION_MODE" = "mirroring" ] && [ "$cm" = "false" ]; }; then
+      die "Producer is $INSPECTION_MODE but consumer/terraform.tfvars has mirroring_mode = $cm - rebuild the package with one inspection_mode."
+    fi
+  fi
   run_stage "$ROOT/consumer" "$mode"
 }
 
@@ -162,5 +175,16 @@ if [ "$ACTION" != "plan" ]; then
     info "Firewalls need 10-15 min to boot. Then run ./verify-ngfw.sh to confirm the LB backends are healthy."
   fi
   has_producer && info "Firewall admin login: ssh -i keys/panw_admin admin@<mgmt-ip>  (web UI password: keys/admin_password)"
+  if has_producer && grep -Eq '^[[:space:]]*ssl_decryption[[:space:]]*=[[:space:]]*true' "$ROOT/producer/terraform.tfvars"; then
+    mkdir -p "$ROOT/keys"
+    if terraform -chdir="$ROOT/producer" output -json decryption 2>/dev/null \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin)["root_ca_pem"].strip())' >"$ROOT/keys/ngfw-decrypt-root-ca.pem" 2>/dev/null \
+        && [ -s "$ROOT/keys/ngfw-decrypt-root-ca.pem" ]; then
+      warn "SSL decryption is ON: install keys/ngfw-decrypt-root-ca.pem (the decryption root CA) in the trust store of every inspected workload, otherwise decrypted HTTPS fails with certificate errors."
+    else
+      rm -f "$ROOT/keys/ngfw-decrypt-root-ca.pem"
+      warn "SSL decryption is ON: export the decryption root CA with: terraform -chdir=producer output -json decryption"
+    fi
+  fi
   info "Next: configure ATP Plus / Frontier Virtual Patching - see POST-DEPLOY-ATP-PLUS.md"
 fi

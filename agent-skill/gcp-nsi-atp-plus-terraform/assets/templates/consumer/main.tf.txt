@@ -1,21 +1,22 @@
 # -------------------------------------------------------------------------------------
-# NSI consumer (out-of-band / packet mirroring) - attaches EXISTING VPC networks to the
-# producer's mirroring deployment group.
+# NSI consumer - attaches EXISTING VPC networks to the producer's deployment group.
 #
 # This plan does NOT create any VPC networks, subnets, VMs, NAT, GKE clusters or
-# certificates, and needs NO organization ID - every resource is project-level. It only
-# creates the Network Security Integration (NSI) consumer resources required to mirror
-# traffic from the networks listed in var.consumer_networks to the producer's firewalls:
+# certificates, and needs NO organization ID - every resource is project-level.
 #
-#   * Mirroring endpoint group               -> references the producer deployment group
-#   * Mirroring endpoint group association   -> one per existing consumer network
-#   * CUSTOM_MIRRORING security profile + security profile group (project-level)
-#   * Packet mirroring rules (action mirror) -> in a new global network firewall policy
-#                                               (associated with each network) or in
-#                                               var.existing_firewall_policy
+#   mirroring_mode = true  (out-of-band, packet mirroring)
+#     * Mirroring endpoint group + one association per network
+#     * CUSTOM_MIRRORING security profile + security profile group
+#     * Packet mirroring rules (action mirror): a COPY of the traffic is inspected
+#   mirroring_mode = false (in-line, packet intercept)
+#     * Intercept endpoint group + one association per network
+#     * CUSTOM_INTERCEPT security profile + security profile group
+#     * Firewall policy rules (action apply_security_profile_group): traffic is steered
+#       THROUGH the firewalls, which can block and decrypt. These rules are evaluated in
+#       the same order as your existing allow/deny rules - choose priorities carefully.
 #
-# In-line (packet intercept) inspection is not part of this package: it requires a
-# detailed assessment by your Palo Alto Networks account team.
+# Rules go into a new global network firewall policy (associated with each network) or
+# into var.existing_firewall_policy.
 # -------------------------------------------------------------------------------------
 
 # -------------------------------------------------------------------------------------
@@ -72,7 +73,8 @@ locals {
 
   # Prefer the full deployment group path exported by the producer ($DEPLOYMENT_GROUP via
   # TF_VAR_deployment_group). Otherwise, reconstruct it from the individual variables.
-  deployment_group = var.deployment_group != "" ? var.deployment_group : "projects/${local.producer_project}/locations/global/mirroringDeploymentGroups/${local.prefix}${var.deployment_group_id}"
+  dg_collection    = var.mirroring_mode ? "mirroringDeploymentGroups" : "interceptDeploymentGroups"
+  deployment_group = var.deployment_group != "" ? var.deployment_group : "projects/${local.producer_project}/locations/global/${local.dg_collection}/${local.prefix}${var.deployment_group_id}"
 
   # Existing consumer networks, keyed by network NAME. Each entry of var.consumer_networks
   # may be a bare network name (resolved inside var.project_id) or a full network path /
@@ -94,11 +96,12 @@ locals {
 
 
 # -------------------------------------------------------------------------------------
-# Mirroring endpoint group + one association per existing network.
+# Endpoint group + one association per existing network (mirroring OR intercept).
 # -------------------------------------------------------------------------------------
 
 resource "google_network_security_mirroring_endpoint_group" "main" {
   provider                    = google-beta
+  count                       = var.mirroring_mode ? 1 : 0
   mirroring_endpoint_group_id = "${local.prefix}epg"
   location                    = "global"
   mirroring_deployment_group  = local.deployment_group
@@ -106,35 +109,69 @@ resource "google_network_security_mirroring_endpoint_group" "main" {
   lifecycle {
     precondition {
       condition     = can(regex("^projects/[^/]+/locations/global/mirroringDeploymentGroups/[^/]+$", local.deployment_group))
-      error_message = "deployment_group must be a mirroring deployment group path: projects/<producer-project>/locations/global/mirroringDeploymentGroups/<name>. In-line (packet intercept) requires a detailed assessment - please contact your Palo Alto Networks account team."
+      error_message = "mirroring_mode = true needs a mirroring deployment group path: projects/<producer-project>/locations/global/mirroringDeploymentGroups/<name>. For an interceptDeploymentGroups path set mirroring_mode = false."
     }
   }
 }
 
 resource "google_network_security_mirroring_endpoint_group_association" "main" {
   provider                                = google-beta
-  for_each                                = local.consumer_networks
+  for_each                                = var.mirroring_mode ? local.consumer_networks : {}
   mirroring_endpoint_group_association_id = lookup(var.endpoint_association_ids, each.key, "${local.prefix}epg-assoc-${each.key}")
   location                                = "global"
   network                                 = each.value
-  mirroring_endpoint_group                = google_network_security_mirroring_endpoint_group.main.id
+  mirroring_endpoint_group                = google_network_security_mirroring_endpoint_group.main[0].id
+}
+
+resource "google_network_security_intercept_endpoint_group" "main" {
+  provider                    = google-beta
+  count                       = var.mirroring_mode ? 0 : 1
+  intercept_endpoint_group_id = "${local.prefix}epg"
+  location                    = "global"
+  intercept_deployment_group  = local.deployment_group
+
+  lifecycle {
+    precondition {
+      condition     = can(regex("^projects/[^/]+/locations/global/interceptDeploymentGroups/[^/]+$", local.deployment_group))
+      error_message = "mirroring_mode = false (in-line) needs an intercept deployment group path: projects/<producer-project>/locations/global/interceptDeploymentGroups/<name>. Producer and consumer must use the same mode."
+    }
+  }
+}
+
+resource "google_network_security_intercept_endpoint_group_association" "main" {
+  provider                                = google-beta
+  for_each                                = var.mirroring_mode ? {} : local.consumer_networks
+  intercept_endpoint_group_association_id = lookup(var.endpoint_association_ids, each.key, "${local.prefix}epg-assoc-${each.key}")
+  location                                = "global"
+  network                                 = each.value
+  intercept_endpoint_group                = google_network_security_intercept_endpoint_group.main[0].id
 }
 
 
 # -------------------------------------------------------------------------------------
-# Project-level CUSTOM_MIRRORING security profile & security profile group.
+# Project-level CUSTOM_MIRRORING / CUSTOM_INTERCEPT security profile + profile group.
 # -------------------------------------------------------------------------------------
 
 resource "google_network_security_security_profile" "main" {
   provider    = google-beta
   name        = "${local.prefix}sp"
-  type        = "CUSTOM_MIRRORING"
+  type        = var.mirroring_mode ? "CUSTOM_MIRRORING" : "CUSTOM_INTERCEPT"
   parent      = "projects/${var.project_id}"
   location    = "global"
-  description = "NSI Mirroring Security Profile"
+  description = var.mirroring_mode ? "NSI Mirroring Security Profile" : "NSI Intercept Security Profile"
 
-  custom_mirroring_profile {
-    mirroring_endpoint_group = google_network_security_mirroring_endpoint_group.main.id
+  dynamic "custom_mirroring_profile" {
+    for_each = var.mirroring_mode ? [1] : []
+    content {
+      mirroring_endpoint_group = google_network_security_mirroring_endpoint_group.main[0].id
+    }
+  }
+
+  dynamic "custom_intercept_profile" {
+    for_each = var.mirroring_mode ? [] : [1]
+    content {
+      intercept_endpoint_group = google_network_security_intercept_endpoint_group.main[0].id
+    }
   }
 }
 
@@ -143,8 +180,9 @@ resource "google_network_security_security_profile_group" "main" {
   name                     = "${local.prefix}spg"
   parent                   = "projects/${var.project_id}"
   location                 = "global"
-  description              = "NSI Mirroring Security Profile Group"
-  custom_mirroring_profile = google_network_security_security_profile.main.id
+  description              = var.mirroring_mode ? "NSI Mirroring Security Profile Group" : "NSI Intercept Security Profile Group"
+  custom_mirroring_profile = var.mirroring_mode ? google_network_security_security_profile.main.id : null
+  custom_intercept_profile = var.mirroring_mode ? null : google_network_security_security_profile.main.id
 }
 
 
@@ -153,14 +191,14 @@ resource "google_network_security_security_profile_group" "main" {
 #
 # A VPC network can be associated with only ONE global network firewall policy. If the
 # existing networks already have one, set var.existing_firewall_policy to its name and
-# the mirroring rules are added to it. Otherwise a new policy is created and associated
-# with every network in var.consumer_networks.
+# the NSI rules are added to it. Otherwise a new policy is created and associated with
+# every network in var.consumer_networks.
 # -------------------------------------------------------------------------------------
 
 resource "google_compute_network_firewall_policy" "main" {
   count       = local.create_firewall_policy ? 1 : 0
   name        = "${local.prefix}consumer-policy"
-  description = "NSI Consumer Firewall Policy (packet mirroring)"
+  description = var.mirroring_mode ? "NSI Consumer Firewall Policy (packet mirroring)" : "NSI Consumer Firewall Policy (packet intercept)"
 }
 
 resource "google_compute_network_firewall_policy_association" "main" {
@@ -172,11 +210,13 @@ resource "google_compute_network_firewall_policy_association" "main" {
 
 
 # -------------------------------------------------------------------------------------
-# Packet mirroring rules: action = mirror (out-of-band copy to the producer firewalls).
+# Out-of-band: packet mirroring rules (action = mirror). Evaluated separately from the
+# firewall rules, so they may share priorities with them.
 # -------------------------------------------------------------------------------------
 
 resource "google_compute_network_firewall_policy_packet_mirroring_rule" "ingress" {
   provider               = google-beta
+  count                  = var.mirroring_mode ? 1 : 0
   firewall_policy        = local.firewall_policy_name
   priority               = var.rule_priority_ingress
   action                 = "mirror"
@@ -193,10 +233,53 @@ resource "google_compute_network_firewall_policy_packet_mirroring_rule" "ingress
 
 resource "google_compute_network_firewall_policy_packet_mirroring_rule" "egress" {
   provider               = google-beta
+  count                  = var.mirroring_mode ? 1 : 0
   firewall_policy        = local.firewall_policy_name
   priority               = var.rule_priority_egress
   action                 = "mirror"
   direction              = "EGRESS"
+  security_profile_group = "//networksecurity.googleapis.com/${google_network_security_security_profile_group.main.id}"
+
+  match {
+    dest_ip_ranges = var.inspect_egress_dest_ranges
+    layer4_configs {
+      ip_protocol = "all"
+    }
+  }
+}
+
+
+# -------------------------------------------------------------------------------------
+# In-line: firewall policy rules (action = apply_security_profile_group). Matching traffic
+# is steered through the producer firewalls; they allow/deny it (and decrypt with SSL
+# Forward Proxy when enabled). These rules share the evaluation order with your existing
+# allow/deny rules in the same policy - a lower number wins.
+# -------------------------------------------------------------------------------------
+
+resource "google_compute_network_firewall_policy_rule" "intercept_ingress" {
+  count                  = var.mirroring_mode ? 0 : 1
+  firewall_policy        = local.firewall_policy_name
+  priority               = var.rule_priority_ingress
+  action                 = "apply_security_profile_group"
+  direction              = "INGRESS"
+  description            = "NSI in-line inspection (ingress) by the producer firewalls"
+  security_profile_group = "//networksecurity.googleapis.com/${google_network_security_security_profile_group.main.id}"
+
+  match {
+    src_ip_ranges = var.inspect_ingress_src_ranges
+    layer4_configs {
+      ip_protocol = "all"
+    }
+  }
+}
+
+resource "google_compute_network_firewall_policy_rule" "intercept_egress" {
+  count                  = var.mirroring_mode ? 0 : 1
+  firewall_policy        = local.firewall_policy_name
+  priority               = var.rule_priority_egress
+  action                 = "apply_security_profile_group"
+  direction              = "EGRESS"
+  description            = "NSI in-line inspection (egress) by the producer firewalls"
   security_profile_group = "//networksecurity.googleapis.com/${google_network_security_security_profile_group.main.id}"
 
   match {

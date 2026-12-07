@@ -5,7 +5,8 @@ output "SET_ENV_VARS" {
 export CONSUMER_PROJECT=${var.project_id}
 export CONSUMER_NETWORKS="${join(" ", keys(local.consumer_networks))}"
 export REGION=${var.region}
-export ENDPOINT_GROUP=${google_network_security_mirroring_endpoint_group.main.id}
+export INSPECTION_MODE=${var.mirroring_mode ? "mirroring" : "intercept"}
+export ENDPOINT_GROUP=${var.mirroring_mode ? google_network_security_mirroring_endpoint_group.main[0].id : google_network_security_intercept_endpoint_group.main[0].id}
 export SECURITY_PROFILE_GROUP=${google_network_security_security_profile_group.main.id}
 export FIREWALL_POLICY=${local.firewall_policy_name}
 
@@ -14,7 +15,8 @@ EOF
 
 output "endpoint_group_associations" {
   description = "Endpoint group association IDs, keyed by consumer network name."
-  value = {
-    for k, v in google_network_security_mirroring_endpoint_group_association.main : k => v.id
-  }
+  value = merge(
+    { for k, v in google_network_security_mirroring_endpoint_group_association.main : k => v.id },
+    { for k, v in google_network_security_intercept_endpoint_group_association.main : k => v.id },
+  )
 }

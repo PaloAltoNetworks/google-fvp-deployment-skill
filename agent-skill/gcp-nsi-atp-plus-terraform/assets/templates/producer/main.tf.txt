@@ -15,6 +15,17 @@ terraform {
       source  = "hashicorp/google-beta"
       version = ">= 6.18, < 8.0"
     }
+    # Only used when ssl_decryption = true: generates the forward-trust / forward-untrust
+    # CA keys whose certificates are rendered into bootstrap.xml.
+    tls = {
+      source  = "hashicorp/tls"
+      version = ">= 4.0, < 5.0"
+    }
+    # Random suffix for CAS pool / CA IDs (CAS never allows a deleted name to be reused).
+    random = {
+      source  = "hashicorp/random"
+      version = ">= 3.5, < 4.0"
+    }
   }
 }
 
@@ -77,6 +88,17 @@ locals {
   )
   panos_config_version = var.panos_config_version != "" ? var.panos_config_version : local.derived_config_version
 
+  # SSL Forward Proxy (in-line only). Certificates come from decryption.tf.
+  ssl_decryption = var.ssl_decryption && !var.mirroring_mode
+  decrypt = local.ssl_decryption ? {
+    root_ca_pem      = local.decrypt_root_ca_pem
+    trust_cert_pem   = local.forward_trust_cert_pem
+    trust_key_pem    = tls_private_key.forward_trust[0].private_key_pem
+    untrust_cert_pem = tls_self_signed_cert.forward_untrust[0].cert_pem
+    untrust_key_pem  = tls_private_key.forward_untrust[0].private_key_pem
+    trust_cn         = var.decrypt_ca_common_name
+  } : null
+
   bootstrap_xml = templatefile("${path.module}/bootstrap_files/bootstrap.xml.tpl", {
     config_version   = local.panos_config_version
     admin_phash      = var.admin_password_hash
@@ -84,6 +106,7 @@ locals {
     loopbacks        = local.lb_loopbacks
     data_gateway     = local.data_gateway
     hc_ranges        = var.health_check_ranges
+    decrypt          = local.decrypt
   })
 }
 
@@ -218,7 +241,7 @@ resource "google_compute_forwarding_rule" "main" {
   ip_protocol            = "UDP"
   network                = google_compute_network.data.id
   subnetwork             = google_compute_subnetwork.data.id
-  is_mirroring_collector = true # out-of-band (packet mirroring) only
+  is_mirroring_collector = var.mirroring_mode # true = packet mirroring, false = packet intercept
 }
 
 # -------------------------------------------------------------------------------------
@@ -379,19 +402,19 @@ resource "google_monitoring_dashboard" "dashboard" {
 }
 
 # -------------------------------------------------------------------------------------
-# Create NSI (out-of-band) Mirroring Deployment Group and Deployments
+# Create the NSI Deployment Group and one Deployment per zone.
 #
-# Only out-of-band (packet mirroring) inspection is supported by this package. For
-# in-line (packet intercept) inspection, contact your Palo Alto Networks account team
-# for a detailed assessment.
+#   mirroring_mode = true  -> out-of-band (packet mirroring): firewalls inspect a COPY
+#   mirroring_mode = false -> in-line (packet intercept): traffic flows through the
+#                             firewalls (can block, can decrypt with SSL Forward Proxy)
 #
-# One mirroring deployment is created per zone (keyed off the per-zone forwarding rules)
-# so that each zone has a dedicated inspection path. The mirroring deployment group is
-# global and aggregates every zonal deployment. All resources are project-level.
+# One deployment per zone (keyed off the per-zone forwarding rules) gives each zone a
+# dedicated inspection path; the global deployment group aggregates them. Project-level.
 # -------------------------------------------------------------------------------------
 
 resource "google_network_security_mirroring_deployment_group" "main" {
   provider                      = google-beta
+  count                         = var.mirroring_mode ? 1 : 0
   mirroring_deployment_group_id = "${local.prefix}deployment-group"
   location                      = "global"
   network                       = google_compute_network.data.id
@@ -399,9 +422,32 @@ resource "google_network_security_mirroring_deployment_group" "main" {
 
 resource "google_network_security_mirroring_deployment" "main" {
   provider                   = google-beta
-  for_each                   = google_compute_forwarding_rule.main
+  for_each                   = var.mirroring_mode ? google_compute_forwarding_rule.main : {}
   mirroring_deployment_id    = "${local.prefix}deployment-${each.key}"
   location                   = each.key
-  mirroring_deployment_group = google_network_security_mirroring_deployment_group.main.id
+  mirroring_deployment_group = google_network_security_mirroring_deployment_group.main[0].id
   forwarding_rule            = each.value.id
+}
+
+resource "google_network_security_intercept_deployment_group" "main" {
+  provider                      = google-beta
+  count                         = var.mirroring_mode ? 0 : 1
+  intercept_deployment_group_id = "${local.prefix}deployment-group"
+  location                      = "global"
+  network                       = google_compute_network.data.id
+}
+
+resource "google_network_security_intercept_deployment" "main" {
+  provider                   = google-beta
+  for_each                   = var.mirroring_mode ? {} : google_compute_forwarding_rule.main
+  intercept_deployment_id    = "${local.prefix}deployment-${each.key}"
+  location                   = each.key
+  intercept_deployment_group = google_network_security_intercept_deployment_group.main[0].id
+  forwarding_rule            = each.value.id
+}
+
+locals {
+  deployment_group_id = (var.mirroring_mode
+    ? google_network_security_mirroring_deployment_group.main[0].id
+  : google_network_security_intercept_deployment_group.main[0].id)
 }

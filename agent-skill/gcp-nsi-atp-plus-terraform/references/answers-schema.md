@@ -7,7 +7,7 @@ session can be resumed (or handed to another agent). `python3 scripts/build_pack
 ```json
 {
   "scope": "both | producer | consumer",
-  "mirroring_mode": true,
+  "inspection_mode": "mirroring | inline",
   "prefix": "nsi",
   "region": "us-west1",
   "zone_count": 3,
@@ -15,7 +15,7 @@ session can be resumed (or handed to another agent). `python3 scripts/build_pack
     "project_id": "",
     "mgmt_allow_ips": ["203.0.113.10/32"],
     "mgmt_public_ip": true,
-    "image_name": "vmseries-flex-bundle2-1114",
+    "image_name": "vmseries-flex-bundle2-1223",
     "license_type": "payg | byol",
     "machine_type": "n2-standard-8",
     "min_firewalls": 1,
@@ -26,6 +26,16 @@ session can be resumed (or handed to another agent). `python3 scripts/build_pack
     "zonal_affinity_spillover_ratio": 0.8,
     "ssh_public_key_path": "",
     "authcodes_file": ""
+  },
+  "decryption": {
+    "ssl_forward_proxy": false,
+    "root_ca": "local",
+    "cas_create_pool": true,
+    "cas_pool_name": "",
+    "cas_location": "",
+    "cert_lifetime_days": 365,
+    "ca_common_name": "NGFW Forward Trust CA",
+    "organization": "Palo Alto Networks POC"
   },
   "consumer": {
     "project_id": "",
@@ -53,7 +63,11 @@ session can be resumed (or handed to another agent). `python3 scripts/build_pack
 | `producer.project_id` | `project_id` | producer |
 | `consumer.project_id` | `project_id` | consumer |
 | `region`, `prefix` | same names | both |
-| `mirroring_mode` (always `true`; `false` is rejected with the account-team message) | `mirroring_mode` | both |
+| `inspection_mode` (`mirroring` -> `true`, `inline` -> `false`; legacy files with only `mirroring_mode` are accepted) | `mirroring_mode` | both |
+| `decryption.ssl_forward_proxy` (inline only) | `ssl_decryption` | producer |
+| `decryption.root_ca` (`local` / `cas`, default `local`) | `decrypt_root` | producer |
+| `decryption.cas_create_pool` / `cas_pool_name` / `cas_location` (written only for `root_ca = cas`) | same names | producer |
+| `decryption.cert_lifetime_days` / `ca_common_name` / `organization` | `decrypt_cert_lifetime_days` / `decrypt_ca_common_name` / `decrypt_organization` | producer |
 | `producer.*` (except `license_type`, `ssh_public_key_path`, `authcodes_file`) | same names | producer |
 | `consumer.*` | same names | consumer |
 | `zone_count`, `atp_plus.*`, `scope`, `license_type` | - (validation / docs only) | - |
