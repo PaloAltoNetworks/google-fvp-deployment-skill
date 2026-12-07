@@ -17,16 +17,22 @@
 | `mirroring_mode` | bool | `true` | Must be `true` (out-of-band packet mirroring only). `false` fails validation with the "contact your Palo Alto Networks account team" message. |
 | `zonal_affinity_spillover` | string | `ZONAL_AFFINITY_SPILL_CROSS_ZONE` | LB zonal affinity mode. |
 | `zonal_affinity_spillover_ratio` | number | `0.8` | Spill-over threshold (SPILL_CROSS_ZONE only). |
+| `admin_password_hash` | string (sensitive) | `""` | SHA-256 crypt hash (`$5$...`) of the firewall admin password, written into `bootstrap.xml`. **Set by `deploy.sh`** (`TF_VAR_admin_password_hash`, password in `keys/admin_password`); never put it in `terraform.tfvars`. Apply fails with a clear message if empty. |
+| `panos_config_version` | string | `""` | `<config version>` of `bootstrap.xml`; empty = from `image_name` (`-1114` -> `11.1.0`, `-1223` -> `12.2.0`). Must not be newer than the image's PAN-OS. |
+| `health_check_ranges` | list(string) | Google HC ranges (`35.191.0.0/16`, `130.211.0.0/22`, `209.85.152.0/22`, `209.85.204.0/22`) | Allowed on the loopback management profile and in `gcp-lb-check-allow`. |
 | `roles` | set(string) | logging/monitoring/viewer roles | Roles for the firewall service account. |
 | `vmseries_metrics` | map | `panSessionActive: 100` | Autoscaling metric targets. |
 | `csp_authcodes`, `csp_pin_id`, `csp_pin_value`, `public_key_path`, `metadata` | - | `""`/`null` | Present for compatibility; **not used** by `main.tf` (authcodes go in `bootstrap_files/authcodes`, SSH key in `bootstrap_files/my_palo_key.pub`). |
 
-Output: `ENVIRONMENT_VARIABLES` - `export PRODUCER_PROJECT / DATA_VPC / DATA_SUBNET / REGION /
+Outputs: `ENVIRONMENT_VARIABLES` - `export PRODUCER_PROJECT / DATA_VPC / DATA_SUBNET / REGION /
 ZONE / BACKEND_SERVICE / DEPLOYMENT_GROUP` plus `TF_VAR_producer_project_id`,
-`TF_VAR_deployment_group`, `TF_VAR_region` bridge lines.
+`TF_VAR_deployment_group`, `TF_VAR_region` bridge lines; `ngfw_loopbacks` (zone -> loopback /
+forwarding-rule IP rendered into `bootstrap.xml`); `forwarding_rule_ips` (zone -> actual IP);
+`ngfw_bootstrap` (bucket, object, config version, data gateway, LB / MIG names).
 
 Required files: `bootstrap_files/init-cfg.txt`, `bootstrap_files/authcodes` (may be empty),
-`bootstrap_files/my_palo_key.pub`, `bootstrap_files/dashboard.json.tpl`.
+`bootstrap_files/my_palo_key.pub`, `bootstrap_files/dashboard.json.tpl`,
+`bootstrap_files/bootstrap.xml.tpl`.
 
 ## Consumer (`consumer/variables.tf`) - existing networks only
 

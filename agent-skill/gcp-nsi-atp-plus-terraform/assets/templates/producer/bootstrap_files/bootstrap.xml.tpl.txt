@@ -1,0 +1,554 @@
+<?xml version="1.0"?>
+<!--
+  VM-Series bootstrap.xml for NSI (out-of-band packet mirroring) - Terraform template.
+  producer/main.tf renders it with templatefile() and uploads it to
+  gs://<bootstrap-bucket>/config/bootstrap.xml BEFORE the firewall instance group exists,
+  so every firewall (including ones the autoscaler adds later) boots fully configured.
+
+  Rendered values (never edit the rendered file by hand):
+    config_version    PAN-OS config version (var.panos_config_version, default from the image name)
+    admin_phash       admin password hash, generated on the laptop by deploy.sh (keys/admin_password)
+    admin_public_key  base64 of bootstrap_files/my_palo_key.pub
+    loopbacks         one per zone: loopback.<n> holds that zone's internal LB forwarding-rule IP,
+                      cidrhost(subnet_cidr_data, 11 + zone index) - the same expression the
+                      forwarding rules use - so the LB health check (HTTPS 443) gets an answer
+    data_gateway      dataplane subnet gateway, cidrhost(subnet_cidr_data, 1)
+    hc_ranges         Google Cloud health-check source ranges
+
+  Routing uses the Advanced Routing Engine (logical-router) because init-cfg.txt enables
+  plugin-op-commands=advance-routing:enable.
+-->
+<config version="${config_version}" urldb="paloaltonetworks">
+  <mgt-config>
+    <users>
+      <entry name="admin">
+        <phash>${admin_phash}</phash>
+        <permissions>
+          <role-based>
+            <superuser>yes</superuser>
+          </role-based>
+        </permissions>
+        <public-key>${admin_public_key}</public-key>
+      </entry>
+    </users>
+    <password-complexity>
+      <enabled>yes</enabled>
+      <minimum-length>8</minimum-length>
+    </password-complexity>
+  </mgt-config>
+  <shared>
+    <application/>
+    <application-group/>
+    <service/>
+    <service-group/>
+    <botnet>
+      <configuration>
+        <http>
+          <dynamic-dns>
+            <enabled>yes</enabled>
+            <threshold>5</threshold>
+          </dynamic-dns>
+          <malware-sites>
+            <enabled>yes</enabled>
+            <threshold>5</threshold>
+          </malware-sites>
+          <recent-domains>
+            <enabled>yes</enabled>
+            <threshold>5</threshold>
+          </recent-domains>
+          <ip-domains>
+            <enabled>yes</enabled>
+            <threshold>10</threshold>
+          </ip-domains>
+          <executables-from-unknown-sites>
+            <enabled>yes</enabled>
+            <threshold>5</threshold>
+          </executables-from-unknown-sites>
+        </http>
+        <other-applications>
+          <irc>yes</irc>
+        </other-applications>
+        <unknown-applications>
+          <unknown-tcp>
+            <destinations-per-hour>10</destinations-per-hour>
+            <sessions-per-hour>10</sessions-per-hour>
+            <session-length>
+              <maximum-bytes>100</maximum-bytes>
+              <minimum-bytes>50</minimum-bytes>
+            </session-length>
+          </unknown-tcp>
+          <unknown-udp>
+            <destinations-per-hour>10</destinations-per-hour>
+            <sessions-per-hour>10</sessions-per-hour>
+            <session-length>
+              <maximum-bytes>100</maximum-bytes>
+              <minimum-bytes>50</minimum-bytes>
+            </session-length>
+          </unknown-udp>
+        </unknown-applications>
+      </configuration>
+      <report>
+        <topn>100</topn>
+        <scheduled>yes</scheduled>
+      </report>
+    </botnet>
+  </shared>
+  <devices>
+    <entry name="localhost.localdomain">
+      <network>
+        <interface>
+          <ethernet>
+            <entry name="ethernet1/1">
+              <layer3>
+                <dhcp-client>
+                  <enable>yes</enable>
+                </dhcp-client>
+              </layer3>
+            </entry>
+          </ethernet>
+          <loopback>
+            <units>
+%{ for lb in loopbacks ~}
+              <entry name="loopback.${lb.index}">
+                <ip>
+                  <entry name="gcp-lb-fwd-rule-${lb.index}"/>
+                </ip>
+                <interface-management-profile>gcp-lb-profile</interface-management-profile>
+                <comment>internal LB forwarding rule ${lb.ip} (${lb.zone})</comment>
+              </entry>
+%{ endfor ~}
+            </units>
+          </loopback>
+        </interface>
+        <profiles>
+          <monitor-profile>
+            <entry name="default">
+              <interval>3</interval>
+              <threshold>5</threshold>
+              <action>wait-recover</action>
+            </entry>
+          </monitor-profile>
+          <interface-management-profile>
+            <entry name="gcp-lb-profile">
+              <https>yes</https>
+              <permitted-ip>
+%{ for r in hc_ranges ~}
+                <entry name="${r}"/>
+%{ endfor ~}
+              </permitted-ip>
+            </entry>
+          </interface-management-profile>
+        </profiles>
+        <ike>
+          <crypto-profiles>
+            <ike-crypto-profiles>
+              <entry name="default">
+                <encryption>
+                  <member>aes-128-cbc</member>
+                  <member>3des</member>
+                </encryption>
+                <hash>
+                  <member>sha1</member>
+                </hash>
+                <dh-group>
+                  <member>group2</member>
+                </dh-group>
+                <lifetime>
+                  <hours>8</hours>
+                </lifetime>
+              </entry>
+              <entry name="Suite-B-GCM-128">
+                <encryption>
+                  <member>aes-128-cbc</member>
+                </encryption>
+                <hash>
+                  <member>sha256</member>
+                </hash>
+                <dh-group>
+                  <member>group19</member>
+                </dh-group>
+                <lifetime>
+                  <hours>8</hours>
+                </lifetime>
+              </entry>
+              <entry name="Suite-B-GCM-256">
+                <encryption>
+                  <member>aes-256-cbc</member>
+                </encryption>
+                <hash>
+                  <member>sha384</member>
+                </hash>
+                <dh-group>
+                  <member>group20</member>
+                </dh-group>
+                <lifetime>
+                  <hours>8</hours>
+                </lifetime>
+              </entry>
+            </ike-crypto-profiles>
+            <ipsec-crypto-profiles>
+              <entry name="default">
+                <esp>
+                  <encryption>
+                    <member>aes-128-cbc</member>
+                    <member>3des</member>
+                  </encryption>
+                  <authentication>
+                    <member>sha1</member>
+                  </authentication>
+                </esp>
+                <dh-group>group2</dh-group>
+                <lifetime>
+                  <hours>1</hours>
+                </lifetime>
+              </entry>
+              <entry name="Suite-B-GCM-128">
+                <esp>
+                  <encryption>
+                    <member>aes-128-gcm</member>
+                  </encryption>
+                  <authentication>
+                    <member>none</member>
+                  </authentication>
+                </esp>
+                <dh-group>group19</dh-group>
+                <lifetime>
+                  <hours>1</hours>
+                </lifetime>
+              </entry>
+              <entry name="Suite-B-GCM-256">
+                <esp>
+                  <encryption>
+                    <member>aes-256-gcm</member>
+                  </encryption>
+                  <authentication>
+                    <member>none</member>
+                  </authentication>
+                </esp>
+                <dh-group>group20</dh-group>
+                <lifetime>
+                  <hours>1</hours>
+                </lifetime>
+              </entry>
+            </ipsec-crypto-profiles>
+            <global-protect-app-crypto-profiles>
+              <entry name="default">
+                <encryption>
+                  <member>aes-128-cbc</member>
+                </encryption>
+                <authentication>
+                  <member>sha1</member>
+                </authentication>
+              </entry>
+            </global-protect-app-crypto-profiles>
+          </crypto-profiles>
+        </ike>
+        <qos>
+          <profile>
+            <entry name="default">
+              <class-bandwidth-type>
+                <mbps>
+                  <class>
+                    <entry name="class1">
+                      <priority>real-time</priority>
+                    </entry>
+                    <entry name="class2">
+                      <priority>high</priority>
+                    </entry>
+                    <entry name="class3">
+                      <priority>high</priority>
+                    </entry>
+                    <entry name="class4">
+                      <priority>medium</priority>
+                    </entry>
+                    <entry name="class5">
+                      <priority>medium</priority>
+                    </entry>
+                    <entry name="class6">
+                      <priority>low</priority>
+                    </entry>
+                    <entry name="class7">
+                      <priority>low</priority>
+                    </entry>
+                    <entry name="class8">
+                      <priority>low</priority>
+                    </entry>
+                  </class>
+                </mbps>
+              </class-bandwidth-type>
+            </entry>
+          </profile>
+        </qos>
+        <logical-router>
+          <entry name="default">
+            <vrf>
+              <entry name="default">
+                <interface>
+                  <member>ethernet1/1</member>
+%{ for lb in loopbacks ~}
+                  <member>loopback.${lb.index}</member>
+%{ endfor ~}
+                </interface>
+                <routing-table>
+                  <ip>
+                    <static-route>
+                      <entry name="default">
+                        <destination>0.0.0.0/0</destination>
+                        <interface>ethernet1/1</interface>
+                        <nexthop>
+                          <ip-address>${data_gateway}</ip-address>
+                        </nexthop>
+                        <metric>10</metric>
+                      </entry>
+                    </static-route>
+                  </ip>
+                </routing-table>
+              </entry>
+            </vrf>
+          </entry>
+        </logical-router>
+      </network>
+      <deviceconfig>
+        <system>
+          <type>
+            <dhcp-client>
+              <send-hostname>yes</send-hostname>
+              <send-client-id>no</send-client-id>
+              <accept-dhcp-hostname>yes</accept-dhcp-hostname>
+              <accept-dhcp-domain>yes</accept-dhcp-domain>
+            </dhcp-client>
+          </type>
+          <update-server>updates.paloaltonetworks.com</update-server>
+          <update-schedule>
+            <threats>
+              <recurring>
+                <weekly>
+                  <day-of-week>wednesday</day-of-week>
+                  <at>01:02</at>
+                  <action>download-only</action>
+                </weekly>
+              </recurring>
+            </threats>
+          </update-schedule>
+          <timezone>US/Pacific</timezone>
+          <service>
+            <disable-telnet>yes</disable-telnet>
+            <disable-http>yes</disable-http>
+          </service>
+          <dns-setting>
+            <servers>
+              <primary>169.254.169.254</primary>
+              <secondary>8.8.8.8</secondary>
+            </servers>
+          </dns-setting>
+          <hostname>PA-VM</hostname>
+          <device-telemetry>
+            <device-health-performance>yes</device-health-performance>
+            <product-usage>yes</product-usage>
+            <threat-prevention>yes</threat-prevention>
+            <region>Americas</region>
+          </device-telemetry>
+        </system>
+        <setting>
+          <advance-routing>yes</advance-routing>
+          <config>
+            <rematch>yes</rematch>
+          </config>
+          <management>
+            <hostname-type-in-syslog>FQDN</hostname-type-in-syslog>
+            <initcfg>
+              <dns-secondary>8.8.8.8</dns-secondary>
+              <dns-primary>169.254.169.254</dns-primary>
+              <type>
+                <dhcp-client>
+                  <send-hostname>yes</send-hostname>
+                  <send-client-id>no</send-client-id>
+                  <accept-dhcp-hostname>yes</accept-dhcp-hostname>
+                  <accept-dhcp-domain>yes</accept-dhcp-domain>
+                </dhcp-client>
+              </type>
+              <public-key>${admin_public_key}</public-key>
+            </initcfg>
+          </management>
+        </setting>
+        <plugins>
+          <vm_series>
+            <gcp-cloudwatch>
+              <enabled>yes</enabled>
+            </gcp-cloudwatch>
+          </vm_series>
+        </plugins>
+      </deviceconfig>
+      <vsys>
+        <entry name="vsys1">
+          <application/>
+          <application-group/>
+          <zone>
+            <entry name="data">
+              <network>
+                <layer3>
+                  <member>ethernet1/1</member>
+                </layer3>
+              </network>
+            </entry>
+            <entry name="gcp-lb-check">
+              <network>
+                <layer3>
+%{ for lb in loopbacks ~}
+                  <member>loopback.${lb.index}</member>
+%{ endfor ~}
+                </layer3>
+              </network>
+            </entry>
+          </zone>
+          <service/>
+          <service-group/>
+          <schedule/>
+          <rulebase>
+            <security>
+              <rules>
+                <entry name="gcp-lb-check-allow">
+                  <from>
+                    <member>any</member>
+                  </from>
+                  <to>
+                    <member>any</member>
+                  </to>
+                  <source>
+                    <member>gcp-lb-check-ips</member>
+                  </source>
+                  <application>
+                    <member>ssl</member>
+                  </application>
+                  <service>
+                    <member>application-default</member>
+                  </service>
+                  <action>allow</action>
+                  <destination>
+                    <member>gcp-lb-fwd-rules</member>
+                  </destination>
+                  <source-user>
+                    <member>any</member>
+                  </source-user>
+                  <category>
+                    <member>any</member>
+                  </category>
+                  <source-hip>
+                    <member>any</member>
+                  </source-hip>
+                  <destination-hip>
+                    <member>any</member>
+                  </destination-hip>
+                  <log-start>no</log-start>
+                  <log-end>no</log-end>
+                </entry>
+                <entry name="data-allow">
+                  <from>
+                    <member>data</member>
+                  </from>
+                  <to>
+                    <member>data</member>
+                  </to>
+                  <source>
+                    <member>any</member>
+                  </source>
+                  <destination>
+                    <member>any</member>
+                  </destination>
+                  <application>
+                    <member>any</member>
+                  </application>
+                  <service>
+                    <member>any</member>
+                  </service>
+                  <action>allow</action>
+                  <profile-setting>
+                    <profiles>
+                      <virus>
+                        <member>default</member>
+                      </virus>
+                      <spyware>
+                        <member>default</member>
+                      </spyware>
+                      <vulnerability>
+                        <member>default</member>
+                      </vulnerability>
+                      <wildfire-analysis>
+                        <member>wildfire</member>
+                      </wildfire-analysis>
+                    </profiles>
+                  </profile-setting>
+                  <source-user>
+                    <member>any</member>
+                  </source-user>
+                  <category>
+                    <member>any</member>
+                  </category>
+                  <source-hip>
+                    <member>any</member>
+                  </source-hip>
+                  <destination-hip>
+                    <member>any</member>
+                  </destination-hip>
+                  <log-start>no</log-start>
+                  <log-end>yes</log-end>
+                </entry>
+              </rules>
+            </security>
+            <default-security-rules>
+              <rules/>
+            </default-security-rules>
+          </rulebase>
+          <address>
+%{ for i, r in hc_ranges ~}
+            <entry name="gcp-lb-check-ip-${i + 1}">
+              <ip-netmask>${r}</ip-netmask>
+            </entry>
+%{ endfor ~}
+%{ for lb in loopbacks ~}
+            <entry name="gcp-lb-fwd-rule-${lb.index}">
+              <ip-netmask>${lb.ip}/32</ip-netmask>
+              <description>internal LB forwarding rule (${lb.zone})</description>
+            </entry>
+%{ endfor ~}
+          </address>
+          <address-group>
+            <entry name="gcp-lb-check-ips">
+              <static>
+%{ for i, r in hc_ranges ~}
+                <member>gcp-lb-check-ip-${i + 1}</member>
+%{ endfor ~}
+              </static>
+            </entry>
+            <entry name="gcp-lb-fwd-rules">
+              <static>
+%{ for lb in loopbacks ~}
+                <member>gcp-lb-fwd-rule-${lb.index}</member>
+%{ endfor ~}
+              </static>
+            </entry>
+          </address-group>
+          <profiles>
+            <wildfire-analysis>
+              <entry name="wildfire">
+                <rules>
+                  <entry name="cloud">
+                    <application>
+                      <member>any</member>
+                    </application>
+                    <file-type>
+                      <member>any</member>
+                    </file-type>
+                    <direction>both</direction>
+                    <analysis>public-cloud</analysis>
+                  </entry>
+                </rules>
+              </entry>
+            </wildfire-analysis>
+          </profiles>
+        </entry>
+      </vsys>
+    </entry>
+  </devices>
+</config>
+

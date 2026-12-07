@@ -125,6 +125,35 @@ variable "mirroring_mode" {
 }
 
 
+variable "admin_password_hash" {
+  description = "SHA-256 crypt hash ($5$...) of the firewall admin password, written into bootstrap.xml. deploy.sh generates the password into keys/admin_password and passes the hash as TF_VAR_admin_password_hash - never put it in terraform.tfvars."
+  type        = string
+  sensitive   = true
+  default     = ""
+
+  validation {
+    condition     = var.admin_password_hash == "" || can(regex("^\\$5\\$[./0-9A-Za-z]{1,16}\\$[./0-9A-Za-z]{43}$", var.admin_password_hash))
+    error_message = "admin_password_hash must be a SHA-256 crypt hash ($5$<salt>$<hash>), e.g. from: openssl passwd -5 -stdin."
+  }
+}
+
+variable "panos_config_version" {
+  description = "PAN-OS config version written into bootstrap.xml (<config version=...>). Empty = derived from image_name (e.g. vmseries-flex-bundle2-1114 -> 11.1.0). Must not be newer than the image's PAN-OS release."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.panos_config_version == "" || can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+$", var.panos_config_version))
+    error_message = "panos_config_version must look like 11.1.0."
+  }
+}
+
+variable "health_check_ranges" {
+  description = "Google Cloud load balancer health-check source ranges; allowed on the loopback management profile and in the gcp-lb-check-allow rule."
+  type        = list(string)
+  default     = ["35.191.0.0/16", "130.211.0.0/22", "209.85.152.0/22", "209.85.204.0/22"]
+}
+
 variable "zonal_affinity_spillover" {
   description = "Zonal affinity mode for the firewall load balancer's backend service. ZONAL_AFFINITY_DISABLED turns the feature off, ZONAL_AFFINITY_STAY_WITHIN_ZONE keeps traffic inside the client's zone, and ZONAL_AFFINITY_SPILL_CROSS_ZONE keeps traffic local until the healthy-backend proportion drops below zonal_affinity_spillover_ratio."
   type        = string

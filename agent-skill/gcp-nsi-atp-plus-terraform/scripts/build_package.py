@@ -278,6 +278,10 @@ def validate(a):
     warnings.append("Out-of-band (packet mirroring): the firewalls inspect a COPY of the traffic, "
                     "so ATP Plus / FVP detect and alert but cannot block.")
     a.setdefault("atp_plus", {})
+    if scope in ("both", "producer"):
+        warnings.append("Firewalls boot with a full bootstrap.xml (loopbacks on the internal LB "
+                        "forwarding-rule IPs, health-check rules, logical-router default route). "
+                        "Run ./verify-ngfw.sh 10-15 min after apply to confirm the backends are healthy.")
     warnings.append("ATP Plus / Frontier Virtual Patching requires PAN-OS 12.2.4+ and content "
                     "9157-10279+. On the current POC image some FVP screens/commands will not "
                     "be present yet; the checklist is in POST-DEPLOY-ATP-PLUS.md.")
@@ -334,6 +338,12 @@ def _producer_files(a):
     files["producer/bootstrap_files/init-cfg.txt"] = (read(os.path.join(bs, "init-cfg.txt")), False)
     files["producer/bootstrap_files/dashboard.json.tpl"] = (
         read(os.path.join(bs, "dashboard.json.tpl.txt")), False)
+    # Full firewall configuration template. Terraform renders it with the internal LB
+    # forwarding-rule IPs (one loopback per zone) and uploads it as config/bootstrap.xml
+    # before the firewalls are created. The admin password hash is injected at apply time
+    # (TF_VAR_admin_password_hash from deploy.sh) - it is never written into the package.
+    files["producer/bootstrap_files/bootstrap.xml.tpl"] = (
+        read(os.path.join(bs, "bootstrap.xml.tpl.txt")), False)
     codes = os.environ.get("NSI_BYOL_AUTHCODES", "")
     if not codes and p.get("authcodes_file"):
         codes = read(os.path.expanduser(p["authcodes_file"]))
@@ -403,6 +413,8 @@ def build(a, out, keygen=True):
     prod = a.get("producer", {})
     files["deploy.sh"] = (read(os.path.join(pkg, "deploy.sh")), True)
     files["destroy.sh"] = (read(os.path.join(pkg, "destroy.sh")), True)
+    if scope in ("both", "producer"):
+        files["verify-ngfw.sh"] = (read(os.path.join(pkg, "verify-ngfw.sh")), True)
     files[".gitignore"] = (read(os.path.join(pkg, "gitignore.txt")), False)
     files["POST-DEPLOY-ATP-PLUS.md"] = (read(os.path.join(REFERENCES, "atp-plus-fvp.md")), False)
     sanitized = json.loads(json.dumps(a))

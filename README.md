@@ -132,8 +132,9 @@ The package contains:
 nsi-package/
 ├── producer/                 firewalls, load balancer, mirroring deployments (+ terraform.tfvars)
 ├── consumer/                 mirroring setup for your existing VPC networks (+ terraform.tfvars)
-├── keys/                     SSH key for the firewall admin user (never commit)
+├── keys/                     SSH key + generated admin password for the firewalls (never commit)
 ├── deploy.sh / destroy.sh
+├── verify-ngfw.sh            post-deploy check: firewall loopbacks = internal LB IPs, backends healthy
 ├── POST-DEPLOY-ATP-PLUS.md   ATP Plus / Frontier Virtual Patching checklist
 └── answers.json              your answers (re-use them to regenerate the package)
 ```
@@ -147,14 +148,31 @@ chmod +x deploy.sh destroy.sh
 ./deploy.sh apply     # producer, then consumer (type "yes" at each prompt)
 ```
 
-`deploy.sh` checks your gcloud login, enables the required APIs, creates the SSH key if needed, applies the producer, passes its deployment group to the consumer, and applies the consumer. `./deploy.sh producer` or `./deploy.sh consumer` applies one part only.
+`deploy.sh` checks your gcloud login, enables the required APIs, creates the SSH key and the firewall admin password if needed, applies the producer, passes its deployment group to the consumer, and applies the consumer. `./deploy.sh producer` or `./deploy.sh consumer` applies one part only.
 
-The firewalls take about 10-15 minutes to boot. To log in:
+**Firewall configuration is automatic.** Before the firewalls are created, Terraform renders `producer/bootstrap_files/bootstrap.xml.tpl` and uploads it to the bootstrap bucket. Each firewall boots with:
+
+* one **loopback per zone carrying that zone's internal load balancer forwarding-rule IP** (`.11`, `.12`, ... of the data subnet - the same addresses Terraform gives the forwarding rules), so the load balancer health checks are answered;
+* a health-check zone and rule limited to Google's health-check ranges, and a `data` zone with an allow rule that uses the default threat profiles;
+* a **logical-router** default route via the data subnet gateway (Advanced Routing, as enabled in `init-cfg.txt`);
+* the `admin` user with your SSH key and a generated password (`keys/admin_password`).
+
+The firewalls take about 10-15 minutes to boot. Then check that they are wired to the load balancer:
+
+```bash
+./verify-ngfw.sh          # loopbacks vs. forwarding rules (terraform + gcloud), bootstrap.xml in the bucket, backend health
+./verify-ngfw.sh --ssh    # also runs read-only show commands on each firewall
+```
+
+To log in:
 
 ```bash
 gcloud compute instances list --filter="name~panw-firewall" --project <producer-project>
-ssh -i keys/panw_admin admin@<mgmt-ip>
+ssh -i keys/panw_admin admin@<mgmt-ip>     # web UI: https://<mgmt-ip>, user admin, password in keys/admin_password
 ```
+
+> [!NOTE]
+> `bootstrap.xml` is applied at **first boot**. If you later change the data subnet, prefix or region, run `./deploy.sh producer` and replace the firewalls (`verify-ngfw.sh` prints the command). The template uses the Advanced Routing Engine (`logical-router`) and a config version derived from the image name; validate it once with a test boot before production.
 
 Then follow `POST-DEPLOY-ATP-PLUS.md` to license and configure ATP Plus on the firewalls. To change a value later, edit `producer/terraform.tfvars` or `consumer/terraform.tfvars` and run `./deploy.sh apply` again.
 

@@ -15,3 +15,29 @@ export TF_VAR_region="$REGION"
 EOT
 
 }
+
+# Loopback IPs rendered into bootstrap.xml, keyed by zone. verify-ngfw.sh compares them
+# with the real forwarding rules (terraform state / gcloud) and with the uploaded file.
+output "ngfw_loopbacks" {
+  description = "zone => internal LB forwarding-rule IP configured as a loopback on every firewall"
+  value       = { for lb in local.lb_loopbacks : lb.zone => lb.ip }
+}
+
+output "forwarding_rule_ips" {
+  description = "zone => actual internal LB forwarding-rule IP"
+  value       = { for z, fr in google_compute_forwarding_rule.main : z => fr.ip_address }
+}
+
+output "ngfw_bootstrap" {
+  description = "Where the rendered firewall configuration lives and what it was rendered with"
+  value = {
+    bucket            = module.bootstrap.bucket_name
+    object            = google_storage_bucket_object.bootstrap_xml.name
+    config_version    = local.panos_config_version
+    data_gateway      = local.data_gateway
+    health_check      = google_compute_region_health_check.main.name
+    backend_service   = google_compute_region_backend_service.main.name
+    instance_group    = google_compute_region_instance_group_manager.main.name
+    forwarding_prefix = "${local.prefix}panw-lb-rule-"
+  }
+}

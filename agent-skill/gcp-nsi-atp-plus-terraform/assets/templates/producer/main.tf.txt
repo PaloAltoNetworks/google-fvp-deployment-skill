@@ -49,6 +49,42 @@ locals {
   prefix                      = var.prefix != null && var.prefix != "" ? "${var.prefix}-" : ""
   public_key_path             = "${path.module}/bootstrap_files/my_palo_key.pub"
   create_monitoring_dashboard = true
+
+  # --- bootstrap.xml inputs --------------------------------------------------------
+  # The internal LB forwarding-rule IPs are deterministic (same expression as
+  # google_compute_forwarding_rule.main below), so bootstrap.xml can be rendered and
+  # uploaded BEFORE the firewalls exist. Do not reference the forwarding-rule resources
+  # here: they depend on the MIG, which depends on this file (dependency cycle).
+  zone_names = data.google_compute_zones.available.names
+  lb_loopbacks = [
+    for i, z in local.zone_names : {
+      index = i + 1
+      zone  = z
+      ip    = cidrhost(var.subnet_cidr_data, 11 + i)
+    }
+  ]
+  data_gateway = cidrhost(var.subnet_cidr_data, 1)
+
+  # Image names end in the PAN-OS release digits:
+  #   vmseries-flex-bundle2-1114 -> 11.1.0, ai-runtime-security-byol-1223 -> 12.2.0,
+  #   vmseries-flex-byol-1014 -> 10.1.0, vmseries-flex-byol-912 -> 9.1.0 (3 digits = 1-digit major).
+  # Anything else falls back to 11.1.0; override with var.panos_config_version.
+  image_version_digits = try(regex("([0-9]{3,4})$", var.image_name)[0], "")
+  derived_config_version = (
+    length(local.image_version_digits) == 4 ? format("%d.%d.0", tonumber(substr(local.image_version_digits, 0, 2)), tonumber(substr(local.image_version_digits, 2, 1))) :
+    length(local.image_version_digits) == 3 ? format("%d.%d.0", tonumber(substr(local.image_version_digits, 0, 1)), tonumber(substr(local.image_version_digits, 1, 1))) :
+    "11.1.0"
+  )
+  panos_config_version = var.panos_config_version != "" ? var.panos_config_version : local.derived_config_version
+
+  bootstrap_xml = templatefile("${path.module}/bootstrap_files/bootstrap.xml.tpl", {
+    config_version   = local.panos_config_version
+    admin_phash      = var.admin_password_hash
+    admin_public_key = base64encode(trimspace(file(local.public_key_path)))
+    loopbacks        = local.lb_loopbacks
+    data_gateway     = local.data_gateway
+    hc_ranges        = var.health_check_ranges
+  })
 }
 
 
@@ -220,6 +256,24 @@ module "bootstrap" {
   }
 }
 
+// Full firewall configuration (loopbacks on the internal LB forwarding-rule IPs, health
+// check rules, default route), rendered from bootstrap_files/bootstrap.xml.tpl. Uploaded
+// before the instance template / MIG, so every firewall - including ones added later by
+// the autoscaler - boots with it. Changing it affects NEW firewalls only.
+resource "google_storage_bucket_object" "bootstrap_xml" {
+  name         = "config/bootstrap.xml"
+  bucket       = module.bootstrap.bucket_name
+  content      = local.bootstrap_xml
+  content_type = "application/xml"
+
+  lifecycle {
+    precondition {
+      condition     = var.admin_password_hash != ""
+      error_message = "admin_password_hash is empty. Run ./deploy.sh (it generates keys/admin_password and exports TF_VAR_admin_password_hash), or export TF_VAR_admin_password_hash=$(openssl passwd -5 -stdin < keys/admin_password)."
+    }
+  }
+}
+
 // Create instance template for the firewall
 resource "google_compute_instance_template" "main" {
   name_prefix      = "${local.prefix}panw-template"
@@ -270,6 +324,7 @@ resource "google_compute_instance_template" "main" {
 
   depends_on = [
     module.bootstrap,
+    google_storage_bucket_object.bootstrap_xml,
     google_compute_router_nat.main
   ]
 }

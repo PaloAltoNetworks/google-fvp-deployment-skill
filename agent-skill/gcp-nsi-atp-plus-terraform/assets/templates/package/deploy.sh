@@ -7,8 +7,10 @@
 #   ./deploy.sh producer    apply only the producer
 #   ./deploy.sh consumer    apply only the consumer (needs the producer deployment group)
 #
-# Flow: producer apply -> read DEPLOYMENT_GROUP from producer outputs ->
-#       export TF_VAR_deployment_group -> consumer apply.
+# Flow: producer apply (renders + uploads the firewall bootstrap.xml with the internal LB
+#       forwarding-rule IPs as loopbacks, then creates the firewalls) -> read
+#       DEPLOYMENT_GROUP from producer outputs -> export TF_VAR_deployment_group ->
+#       consumer apply -> ./verify-ngfw.sh --no-health (config check).
 # Set AUTO_APPROVE=1 to skip the interactive "yes" prompts (not recommended).
 # Full guide (prerequisites, IAM roles, ATP Plus setup): the README of the
 # agent-skills-google-cloud-nsi-ATP-plus project. ATP Plus checklist: POST-DEPLOY-ATP-PLUS.md
@@ -54,6 +56,31 @@ ensure_ssh_key() {
   cp "$ROOT/keys/panw_admin.pub" "$pub"
 }
 
+# The firewall configuration (bootstrap_files/bootstrap.xml.tpl, rendered by Terraform)
+# replaces the whole PAN-OS config, so it must carry an admin password hash. The password is
+# generated once into keys/admin_password (git-ignored, never zipped) and only its SHA-256
+# crypt hash is passed to Terraform through TF_VAR_admin_password_hash.
+ensure_admin_password() {
+  local pw="$ROOT/keys/admin_password"
+  if [ -n "${TF_VAR_admin_password_hash:-}" ]; then
+    info "Using TF_VAR_admin_password_hash from the environment"
+    return 0
+  fi
+  command -v openssl >/dev/null || die "openssl not found - needed to hash the firewall admin password"
+  if [ ! -s "$pw" ]; then
+    info "Generating the firewall admin password (keys/admin_password)"
+    mkdir -p "$ROOT/keys"
+    ( umask 077
+      # 20 chars from a safe alphabet + guaranteed upper/lower/digit for PAN-OS complexity.
+      printf 'Pa9%s\n' "$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 17)" >"$pw" )
+  fi
+  local hash
+  hash="$(head -n1 "$pw" | tr -d '\r\n' | openssl passwd -5 -stdin)" \
+    || die "openssl passwd -5 failed (needs OpenSSL 1.1.1+). Install a newer openssl or export TF_VAR_admin_password_hash."
+  case "$hash" in '$5$'*) ;; *) die "unexpected password hash format from openssl" ;; esac
+  export TF_VAR_admin_password_hash="$hash"
+}
+
 run_stage() {  # run_stage <dir> <plan|apply>
   local dir="$1" mode="$2"
   info "==> $(basename "$dir"): terraform init"
@@ -75,6 +102,7 @@ producer() {
     storage.googleapis.com monitoring.googleapis.com networksecurity.googleapis.com \
     cloudresourcemanager.googleapis.com
   ensure_ssh_key
+  ensure_admin_password
   run_stage "$ROOT/producer" "$mode"
 }
 
@@ -128,5 +156,11 @@ esac
 if [ "$ACTION" != "plan" ]; then
   has_producer && { info "Producer outputs:"; terraform -chdir="$ROOT/producer" output -raw ENVIRONMENT_VARIABLES 2>/dev/null || true; }
   has_consumer && { info "Consumer outputs:"; terraform -chdir="$ROOT/consumer" output -raw SET_ENV_VARS 2>/dev/null || true; }
+  if has_producer && [ "$ACTION" != "consumer" ] && [ -x "$ROOT/verify-ngfw.sh" ]; then
+    info "Checking the firewall configuration (loopbacks = internal LB forwarding-rule IPs)"
+    "$ROOT/verify-ngfw.sh" --no-health || warn "verify-ngfw.sh reported a problem - see above."
+    info "Firewalls need 10-15 min to boot. Then run ./verify-ngfw.sh to confirm the LB backends are healthy."
+  fi
+  has_producer && info "Firewall admin login: ssh -i keys/panw_admin admin@<mgmt-ip>  (web UI password: keys/admin_password)"
   info "Next: configure ATP Plus / Frontier Virtual Patching - see POST-DEPLOY-ATP-PLUS.md"
 fi

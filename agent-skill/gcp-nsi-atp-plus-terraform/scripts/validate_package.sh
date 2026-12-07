@@ -27,9 +27,56 @@ for dir in producer consumer; do
 done
 
 if [ -f "$PKG/producer/main.tf" ]; then
-  for f in init-cfg.txt authcodes dashboard.json.tpl; do
+  for f in init-cfg.txt authcodes dashboard.json.tpl bootstrap.xml.tpl; do
     [ -f "$PKG/producer/bootstrap_files/$f" ] && ok "bootstrap_files/$f" || bad "bootstrap_files/$f missing"
   done
+  # Render bootstrap.xml.tpl offline with a 3- and a 4-zone region and a dummy hash, and
+  # check it is well-formed and carries one loopback per zone on cidrhost(data, 11 + i).
+  if [ -f "$PKG/producer/bootstrap_files/bootstrap.xml.tpl" ]; then
+    rt="$(mktemp -d)"
+    cp "$PKG/producer/bootstrap_files/bootstrap.xml.tpl" "$rt/bootstrap.xml.tpl"
+    cat >"$rt/main.tf" <<'TFEOF'
+variable "zones" { type = list(string) }
+variable "cidr" { type = string }
+locals {
+  lbs = [for i, z in var.zones : { index = i + 1, zone = z, ip = cidrhost(var.cidr, 11 + i) }]
+}
+output "xml" {
+  value = templatefile("${path.module}/bootstrap.xml.tpl", {
+    config_version   = "11.1.0"
+    admin_phash      = "$5$validate$0000000000000000000000000000000000000000000"
+    admin_public_key = base64encode("ssh-rsa AAAA validate")
+    loopbacks        = local.lbs
+    data_gateway     = cidrhost(var.cidr, 1)
+    hc_ranges        = ["35.191.0.0/16", "130.211.0.0/22", "209.85.152.0/22", "209.85.204.0/22"]
+  })
+}
+TFEOF
+    rendered_ok=1
+    for spec in "3:10.0.1.0/28:us-west1-a,us-west1-b,us-west1-c" "4:10.20.0.0/27:x-a,x-b,x-c,x-d"; do
+      n="${spec%%:*}"; rest="${spec#*:}"; cidr="${rest%%:*}"; zones="${rest#*:}"
+      zl="[$(printf '"%s",' ${zones//,/ } | sed 's/,$//')]"
+      if ! xml="$(terraform -chdir="$rt" init -backend=false -input=false >/dev/null 2>&1 \
+            && terraform -chdir="$rt" apply -auto-approve -input=false -state="$rt/s$n.tfstate" \
+                 -var "zones=$zl" -var "cidr=$cidr" >/dev/null 2>&1 \
+            && terraform -chdir="$rt" output -state="$rt/s$n.tfstate" -raw xml 2>/dev/null)"; then
+        bad "bootstrap.xml.tpl failed to render ($n zones)"; rendered_ok=0; continue
+      fi
+      if command -v xmllint >/dev/null 2>&1; then
+        printf '%s' "$xml" | xmllint --noout - 2>/dev/null || { bad "rendered bootstrap.xml ($n zones) is not well-formed XML"; rendered_ok=0; }
+      fi
+      [ "$(printf '%s' "$xml" | grep -c '<entry name="loopback\.')" -eq "$n" ] || { bad "rendered bootstrap.xml ($n zones): wrong loopback count"; rendered_ok=0; }
+      base="${cidr%/*}"; pfx="${base%.*}"; last="${base##*.}"
+      for i in $(seq 0 $((n - 1))); do
+        printf '%s' "$xml" | grep -q "<ip-netmask>$pfx.$((last + 11 + i))/32</ip-netmask>" \
+          || { bad "rendered bootstrap.xml ($n zones): loopback $pfx.$((last + 11 + i)) missing"; rendered_ok=0; }
+      done
+      printf '%s' "$xml" | grep -q "<ip-address>$pfx.$((last + 1))</ip-address>" \
+        || { bad "rendered bootstrap.xml ($n zones): default route via $pfx.$((last + 1)) missing"; rendered_ok=0; }
+    done
+    [ "$rendered_ok" = 1 ] && ok "bootstrap.xml.tpl renders (3 and 4 zones): loopbacks = LB IPs .11+, default route via .1"
+    rm -rf "$rt"
+  fi
   grep -q 'geneve-inspect:enable' "$PKG/producer/bootstrap_files/init-cfg.txt" 2>/dev/null \
     && ok "init-cfg.txt enables geneve-inspect" || bad "init-cfg.txt lacks geneve-inspect:enable"
   [ -s "$PKG/producer/bootstrap_files/my_palo_key.pub" ] && ok "my_palo_key.pub" \
@@ -37,7 +84,9 @@ if [ -f "$PKG/producer/main.tf" ]; then
 fi
 
 echo "scripts"
-for s in deploy.sh destroy.sh; do
+SCRIPTS="deploy.sh destroy.sh"
+[ -f "$PKG/producer/main.tf" ] && SCRIPTS="$SCRIPTS verify-ngfw.sh"
+for s in $SCRIPTS; do
   [ -f "$PKG/$s" ] || { bad "$s missing"; continue; }
   bash -n "$PKG/$s" && ok "$s syntax" || bad "$s syntax"
   [ -x "$PKG/$s" ] && ok "$s executable" || bad "$s not executable"
@@ -45,7 +94,10 @@ done
 
 echo "hygiene"
 if find "$PKG" -name '*.tfstate*' -not -path '*/.terraform/*' | grep -q .; then bad "state files present"; else ok "no state files"; fi
-if grep -RIl --exclude-dir=.terraform --exclude-dir=keys -E '<phash>|BEGIN (RSA |OPENSSH )?PRIVATE KEY' "$PKG" >/dev/null 2>&1; then
+# A real crypt hash ($1$/$5$/$6$...) or private key must never be in the package; the
+# bootstrap.xml.tpl placeholder <phash>${admin_phash}</phash> is fine (filled at apply time).
+if grep -RIl --exclude-dir=.terraform --exclude-dir=keys \
+     -E '<phash>\$[0-9a-z]+\$|BEGIN (RSA |OPENSSH |ENCRYPTED )?PRIVATE KEY|<private-key>' "$PKG" >/dev/null 2>&1; then
   bad "password hash or private key found outside keys/"
 else ok "no password hashes / private keys outside keys/"; fi
 
