@@ -15,10 +15,9 @@
 | `machine_type` | string | `n2-standard-8` | Firewall machine type. |
 | `min_firewalls` / `max_firewalls` | number | `2` / `2` | Autoscaler bounds. |
 | `mirroring_mode` | bool | `true` | `true` = out-of-band packet mirroring (mirroring deployment group); `false` = in-line packet intercept (intercept deployment group, `is_mirroring_collector = false`). |
-| `ssl_decryption` | bool | `false` | In-line only: SSL Forward Proxy with a forward-trust CA rendered into `bootstrap.xml` (`decryption.tf`). Ignored when `mirroring_mode = true`. |
-| `decrypt_root` | string | `"local"` | Root CA that signs forward-trust: `local` (Terraform `tls` provider, no cost, root key in the state) or `cas` (Certificate Authority Service ENTERPRISE CA, billed while it exists). |
-| `cas_create_pool` / `cas_pool_name` / `cas_location` | bool / string / string | `true` / `""` / `""` (= region) | `decrypt_root = "cas"` only. Create an ENTERPRISE CA pool + self-signed root CA (IDs `<prefix>-ngfw-decrypt-<hex>` / `<prefix>-ngfw-root-<hex>`; CAS never reuses deleted IDs), or issue from the existing pool `cas_pool_name`. |
-| `decrypt_root_ca_lifetime_days` | number | `3650` | Lifetime of the root CA the package creates (local, or new CAS pool). |
+| `ssl_decryption` | bool | `false` | In-line only: SSL Forward Proxy with a forward-trust CA (`decryption.tf`), imported into the firewalls by `configure-ngfw.sh certs` (sensitive output `decryption_bundle`). Ignored when `mirroring_mode = true`. |
+| `decrypt_cert_source` | string | `"local"` | `local` (POC / POV): Terraform's `tls` provider creates root, forward-trust and forward-untrust CAs; `configure-ngfw.sh certs` imports them. `manual`: customer-managed certificates (PAN-OS self-signed, enterprise PKI, Panorama / Strata Cloud Manager); Terraform creates none, `configure-ngfw.sh certs` checks them and creates the rule. |
+| `decrypt_root_ca_lifetime_days` | number | `3650` | Lifetime of the root CA Terraform creates (`local`). |
 | `decrypt_cert_lifetime_days` | number | `365` | Forward-trust / forward-untrust lifetime (30-1825). |
 | `decrypt_ca_common_name` / `decrypt_organization` | string | `NGFW Forward Trust CA` / `Palo Alto Networks POC` | Subject of the CAs. |
 | `zonal_affinity_spillover` | string | `ZONAL_AFFINITY_SPILL_CROSS_ZONE` | LB zonal affinity mode. |
@@ -35,7 +34,7 @@ ZONE / BACKEND_SERVICE / DEPLOYMENT_GROUP` plus `TF_VAR_producer_project_id`,
 `TF_VAR_deployment_group`, `TF_VAR_region` bridge lines; `ngfw_loopbacks` (zone -> loopback /
 forwarding-rule IP rendered into `bootstrap.xml`); `forwarding_rule_ips` (zone -> actual IP);
 `ngfw_bootstrap` (bucket, object, config version, data gateway, LB / MIG names, mode,
-ssl_decryption); `decryption` (enabled, root = local/cas, CAS pool (cas only), forward-trust CN, `root_ca_pem` for the
+ssl_decryption); `decryption` (enabled, cert_source, forward-trust CN, `root_ca_pem` (`local`) for the
 workloads' trust stores - `deploy.sh` writes it to `keys/ngfw-decrypt-root-ca.pem`).
 
 Required files: `bootstrap_files/init-cfg.txt`, `bootstrap_files/authcodes` (may be empty),

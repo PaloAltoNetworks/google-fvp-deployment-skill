@@ -58,9 +58,8 @@ check_project() {  # check_project <project> <label> <apis...>
 }
 
 if command -v gcloud >/dev/null 2>&1; then
-  # privateca is only needed for in-line + SSL decryption with root_ca = cas (deploy.sh enables it then).
   check_project "$PRODUCER" "Producer" compute.googleapis.com iam.googleapis.com storage.googleapis.com \
-    monitoring.googleapis.com networksecurity.googleapis.com privateca.googleapis.com
+    monitoring.googleapis.com networksecurity.googleapis.com
   check_project "$CONSUMER" "Consumer" compute.googleapis.com networksecurity.googleapis.com
 fi
 

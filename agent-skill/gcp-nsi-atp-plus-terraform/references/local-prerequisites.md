@@ -26,7 +26,6 @@ gcloud config set project <producer-project>
 ## APIs (deploy.sh enables them automatically on apply)
 
 * Producer: `compute`, `iam`, `storage`, `monitoring`, `networksecurity`, `cloudresourcemanager`
-  (+ `privateca` when SSL decryption uses `root_ca = cas`)
 * Consumer: `compute`, `networksecurity`
 
 ```bash
@@ -37,7 +36,7 @@ gcloud services enable compute.googleapis.com networksecurity.googleapis.com --p
 
 | Scope | Roles |
 | :--- | :--- |
-| Producer project | `roles/compute.admin`, `roles/iam.serviceAccountAdmin`, `roles/iam.serviceAccountUser`, `roles/resourcemanager.projectIamAdmin`, `roles/storage.admin`, `roles/monitoring.editor`, `roles/networksecurity.mirroringDeploymentAdmin` (in-line: `roles/networksecurity.interceptDeploymentAdmin`), `roles/serviceusage.serviceUsageAdmin`; SSL decryption with `root_ca = cas`: `roles/privateca.admin` (new pool) or `roles/privateca.certificateRequester` on an existing pool |
+| Producer project | `roles/compute.admin`, `roles/iam.serviceAccountAdmin`, `roles/iam.serviceAccountUser`, `roles/resourcemanager.projectIamAdmin`, `roles/storage.admin`, `roles/monitoring.editor`, `roles/networksecurity.mirroringDeploymentAdmin` (in-line: `roles/networksecurity.interceptDeploymentAdmin`), `roles/serviceusage.serviceUsageAdmin` |
 | Consumer project | `roles/compute.securityAdmin`, `roles/compute.networkAdmin`, `roles/networksecurity.mirroringEndpointAdmin` (in-line: `roles/networksecurity.interceptEndpointAdmin`), `roles/networksecurity.securityProfileAdmin` |
 | Cross-project | `roles/networksecurity.mirroringDeploymentUser` (in-line: `roles/networksecurity.interceptDeploymentUser`) on the producer project |
 

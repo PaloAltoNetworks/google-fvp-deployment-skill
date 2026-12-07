@@ -65,10 +65,7 @@ EXAMPLE = {
     },
     "decryption": {
         "ssl_forward_proxy": False,
-        "root_ca": "local",
-        "cas_create_pool": True,
-        "cas_pool_name": "",
-        "cas_location": "",
+        "cert_source": "local",
         "cert_lifetime_days": 365,
         "ca_common_name": "NGFW Forward Trust CA",
         "organization": "Palo Alto Networks POC",
@@ -199,21 +196,19 @@ def _validate_producer(a, p, warnings):
 
 
 def _validate_decryption(a, d, warnings):
-    """SSL Forward Proxy (in-line only). The forward-trust CA is signed by a local root
-    (Terraform tls provider, default, no cost) or by Certificate Authority Service."""
+    """SSL Forward Proxy (in-line only). cert_source local = Terraform tls provider creates
+    the CAs (POC / POV, default); manual = customer-managed certificates on the firewall
+    (PAN-OS self-signed, enterprise PKI, Panorama / Strata Cloud Manager)."""
     d["ssl_forward_proxy"] = bool(d.get("ssl_forward_proxy", False))
     if d["ssl_forward_proxy"] and a["mirroring_mode"]:
         raise AnswerError("decryption.ssl_forward_proxy needs inspection_mode = inline: with packet "
                           "mirroring the firewall only sees a copy of the traffic and cannot decrypt it")
     if d["ssl_forward_proxy"] and a["scope"] == "consumer":
         raise AnswerError("decryption is configured on the producer firewalls - use scope both or producer")
-    d["root_ca"] = str(d.get("root_ca") or "local").strip().lower()
-    if d["root_ca"] not in ("local", "cas"):
-        raise AnswerError("decryption.root_ca must be local (Terraform-generated root, no cost) or cas "
-                          "(Google Certificate Authority Service)")
-    d["cas_create_pool"] = bool(d.get("cas_create_pool", True))
-    d["cas_pool_name"] = (d.get("cas_pool_name") or "").strip()
-    d["cas_location"] = (d.get("cas_location") or "").strip()
+    d["cert_source"] = str(d.get("cert_source") or "local").strip().lower()
+    if d["cert_source"] not in ("local", "manual"):
+        raise AnswerError("decryption.cert_source must be local (Terraform-generated CAs, POC / POV) or "
+                          "manual (customer-managed certificates on the firewall)")
     d["cert_lifetime_days"] = int(d.get("cert_lifetime_days", 365))
     d["ca_common_name"] = (d.get("ca_common_name") or "NGFW Forward Trust CA").strip()
     d["organization"] = (d.get("organization") or "Palo Alto Networks POC").strip()
@@ -224,33 +219,26 @@ def _validate_decryption(a, d, warnings):
     for k in ("ca_common_name", "organization"):
         if not 1 <= len(d[k]) <= 64:
             raise AnswerError("decryption.%s must be 1-64 characters" % k)
-    if d["root_ca"] == "cas":
-        if not d["cas_create_pool"] and not d["cas_pool_name"]:
-            raise AnswerError("decryption.cas_create_pool = false needs decryption.cas_pool_name "
-                              "(an existing ENTERPRISE CA pool that may issue CA certificates)")
-        if d["cas_pool_name"] and not re.match(r"^[a-zA-Z0-9_-]{1,63}$", d["cas_pool_name"]):
-            raise AnswerError("decryption.cas_pool_name %r is not a valid CA pool ID" % d["cas_pool_name"])
-        if d["cas_location"] and not re.match(r"^[a-z]+-[a-z]+[0-9]+$", d["cas_location"]):
-            raise AnswerError("decryption.cas_location %r is not a region" % d["cas_location"])
-        if d["cas_create_pool"]:
-            warnings.append("SSL decryption (root_ca = cas) creates a Certificate Authority Service "
-                            "ENTERPRISE CA pool + root CA: listed at US$200 per CA per month plus US$0.50 "
-                            "per certificate (check current pricing / your billing SKU). The CA is billed "
-                            "while it exists - disabling it does NOT stop billing; ./destroy.sh deletes it "
-                            "immediately. Use root_ca = local for a no-cost POC.")
-        else:
-            warnings.append("Existing CA pool %r must be ENTERPRISE tier and its issuance policy must allow "
-                            "CA certificates (is_ca, path length 0)." % d["cas_pool_name"])
-        warnings.append("SSL decryption: the forward-trust private key is in the bootstrap bucket and the "
-                        "local Terraform state - keep both private.")
+    if d["cert_source"] == "local":
+        warnings.append("SSL decryption (cert_source = local, POC / POV only): Terraform generates the root "
+                        "and forward-trust CAs on this laptop. Their private keys live in "
+                        "producer/terraform.tfstate - anyone with the state file can mint certificates your "
+                        "workloads trust. Production: customer enterprise PKI (cert_source = manual), "
+                        "managed with Panorama / Strata Cloud Manager - see the README.")
+        warnings.append("SSL decryption: after apply, ./verify-ngfw.sh --configure --wait imports the "
+                        "certificates into the firewalls over the XML API and creates the decryption rule "
+                        "ENABLED (--disable-decryption to keep it off). Run ./configure-ngfw.sh certs again "
+                        "for firewalls the autoscaler adds later.")
+        warnings.append("SSL decryption: install keys/ngfw-decrypt-root-ca.pem (written by deploy.sh) in the "
+                        "trust store of every inspected workload, or decrypted HTTPS fails with certificate "
+                        "errors. Destroy + redeploy creates a NEW root CA.")
     else:
-        warnings.append("SSL decryption (root_ca = local): Terraform generates the root CA on this laptop "
-                        "(no cost). The ROOT private key and the forward-trust key live in "
-                        "producer/terraform.tfstate (and the forward-trust key in the bootstrap bucket) - "
-                        "anyone with the state file can mint certificates your workloads trust.")
-    warnings.append("SSL decryption: install keys/ngfw-decrypt-root-ca.pem (written by deploy.sh) in the "
-                    "trust store of every inspected workload, or decrypted HTTPS fails with certificate "
-                    "errors. Destroy + redeploy creates a NEW root CA.")
+        warnings.append("SSL decryption (cert_source = manual): Terraform creates no certificates. Create the "
+                        "Forward Trust / Forward Untrust certificates on the firewall (PAN-OS self-signed CA "
+                        "for a POC, or a CSR signed by your enterprise PKI for production) or push them from "
+                        "Panorama / Strata Cloud Manager - steps in the README. ./configure-ngfw.sh certs then "
+                        "checks them and creates the decryption rule (ENABLED, --disable-decryption to keep "
+                        "it off).")
 
 
 def _validate_consumer(a, c, warnings):
@@ -462,16 +450,11 @@ def _decryption_items(a):
     if not d.get("ssl_forward_proxy"):
         return [("ssl_decryption", False)]
     items = [("ssl_decryption", True),
-             ("decrypt_root", d["root_ca"]),
-             ("decrypt_cert_lifetime_days", d["cert_lifetime_days"]),
-             ("decrypt_ca_common_name", d["ca_common_name"]),
-             ("decrypt_organization", d["organization"])]
-    if d["root_ca"] == "cas":
-        items.append(("cas_create_pool", d["cas_create_pool"]))
-        if d["cas_pool_name"]:
-            items.append(("cas_pool_name", d["cas_pool_name"]))
-        if d["cas_location"]:
-            items.append(("cas_location", d["cas_location"]))
+             ("decrypt_cert_source", d["cert_source"])]
+    if d["cert_source"] == "local":
+        items += [("decrypt_cert_lifetime_days", d["cert_lifetime_days"]),
+                  ("decrypt_ca_common_name", d["ca_common_name"]),
+                  ("decrypt_organization", d["organization"])]
     return items
 
 
@@ -521,9 +504,13 @@ def build(a, out, keygen=True):
     files["destroy.sh"] = (read(os.path.join(pkg, "destroy.sh")), True)
     if scope in ("both", "producer"):
         files["verify-ngfw.sh"] = (read(os.path.join(pkg, "verify-ngfw.sh")), True)
+        files["configure-ngfw.sh"] = (read(os.path.join(pkg, "configure-ngfw.sh")), True)
     files[".gitignore"] = (read(os.path.join(pkg, "gitignore.txt")), False)
     files["POST-DEPLOY-ATP-PLUS.md"] = (read(os.path.join(REFERENCES, "atp-plus-fvp.md")), False)
-    if scope in ("both", "producer") and (a.get("decryption") or {}).get("ssl_forward_proxy"):
+    dec = a.get("decryption") or {}
+    if scope in ("both", "producer") and dec.get("ssl_forward_proxy"):
+        # The Linux trust-store guide applies to every source (the workloads must trust the
+        # root that signs forward-trust); the file names refer to the local root.
         files["INSTALL-ROOT-CA.md"] = (read(os.path.join(REFERENCES, "install-root-ca.md")), False)
     sanitized = json.loads(json.dumps(a))
     sanitized.get("producer", {}).pop("authcodes_file", None)

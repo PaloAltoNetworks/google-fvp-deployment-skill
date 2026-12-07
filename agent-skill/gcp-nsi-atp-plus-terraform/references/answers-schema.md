@@ -29,10 +29,7 @@ session can be resumed (or handed to another agent). `python3 scripts/build_pack
   },
   "decryption": {
     "ssl_forward_proxy": false,
-    "root_ca": "local",
-    "cas_create_pool": true,
-    "cas_pool_name": "",
-    "cas_location": "",
+    "cert_source": "local",
     "cert_lifetime_days": 365,
     "ca_common_name": "NGFW Forward Trust CA",
     "organization": "Palo Alto Networks POC"
@@ -65,8 +62,7 @@ session can be resumed (or handed to another agent). `python3 scripts/build_pack
 | `region`, `prefix` | same names | both |
 | `inspection_mode` (`mirroring` -> `true`, `inline` -> `false`; legacy files with only `mirroring_mode` are accepted) | `mirroring_mode` | both |
 | `decryption.ssl_forward_proxy` (inline only) | `ssl_decryption` | producer |
-| `decryption.root_ca` (`local` / `cas`, default `local`) | `decrypt_root` | producer |
-| `decryption.cas_create_pool` / `cas_pool_name` / `cas_location` (written only for `root_ca = cas`) | same names | producer |
+| `decryption.cert_source` (`local` / `manual`, default `local`) | `decrypt_cert_source` | producer |
 | `decryption.cert_lifetime_days` / `ca_common_name` / `organization` | `decrypt_cert_lifetime_days` / `decrypt_ca_common_name` / `decrypt_organization` | producer |
 | `producer.*` (except `license_type`, `ssh_public_key_path`, `authcodes_file`) | same names | producer |
 | `consumer.*` | same names | consumer |

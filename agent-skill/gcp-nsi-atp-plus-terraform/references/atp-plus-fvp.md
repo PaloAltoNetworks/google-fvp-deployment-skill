@@ -45,8 +45,11 @@ Each step links to the Palo Alto Networks documentation for the exact screens.
 - [ ] **5. Allow the FVP FQDNs (optional)** - only if existing security policies restrict the
       firewall's own outbound traffic: the FVP FQDNs differ from the ATP FQDNs. See
       [Configure Advanced Forwarding Settings](https://docs.paloaltonetworks.com/advanced-threat-prevention/getting-started/configure-advanced-forwarding-settings).
-- [ ] **6. Update content** - *Device > Dynamic Updates*: install Applications and Threats
-      **9157-10279 or later**.
+- [ ] **6. Update content** - `./configure-ngfw.sh content` downloads and installs the latest
+      Applications and Threats, then antivirus, then WildFire on every firewall and reports
+      whether **9157-10279 or later** is installed (`./verify-ngfw.sh --configure` runs it
+      too). `bootstrap.xml` also schedules automatic updates (threats every 30 min, antivirus
+      hourly, WildFire every minute). Manual alternative: *Device > Dynamic Updates*.
 - [ ] **7. Configure FVP** - *Objects > Security Profiles > Vulnerability Protection*: create
       or clone a profile, open the **Frontier Virtual Patching** tab and enable it. Attach
       the profile (or a profile group) to the security policy rule(s) that match the

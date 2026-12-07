@@ -16,12 +16,12 @@ terraform {
       version = ">= 6.18, < 8.0"
     }
     # Only used when ssl_decryption = true: generates the forward-trust / forward-untrust
-    # CA keys whose certificates are rendered into bootstrap.xml.
+    # CA keys (imported into the firewalls by configure-ngfw.sh, not via bootstrap.xml).
     tls = {
       source  = "hashicorp/tls"
       version = ">= 4.0, < 5.0"
     }
-    # Random suffix for CAS pool / CA IDs (CAS never allows a deleted name to be reused).
+    # Used by the bootstrap module (random bucket-name suffix).
     random = {
       source  = "hashicorp/random"
       version = ">= 3.5, < 4.0"
@@ -88,16 +88,11 @@ locals {
   )
   panos_config_version = var.panos_config_version != "" ? var.panos_config_version : local.derived_config_version
 
-  # SSL Forward Proxy (in-line only). Certificates come from decryption.tf.
+  # SSL Forward Proxy (in-line only). Certificates come from decryption.tf and are NOT put
+  # in bootstrap.xml: PAN-OS keeps a bootstrap private key as plain PEM and every commit
+  # then fails. ./configure-ngfw.sh certs imports them through the XML API instead
+  # (sensitive output decryption_bundle).
   ssl_decryption = var.ssl_decryption && !var.mirroring_mode
-  decrypt = local.ssl_decryption ? {
-    root_ca_pem      = local.decrypt_root_ca_pem
-    trust_cert_pem   = local.forward_trust_cert_pem
-    trust_key_pem    = tls_private_key.forward_trust[0].private_key_pem
-    untrust_cert_pem = tls_self_signed_cert.forward_untrust[0].cert_pem
-    untrust_key_pem  = tls_private_key.forward_untrust[0].private_key_pem
-    trust_cn         = var.decrypt_ca_common_name
-  } : null
 
   bootstrap_xml = templatefile("${path.module}/bootstrap_files/bootstrap.xml.tpl", {
     config_version   = local.panos_config_version
@@ -106,7 +101,6 @@ locals {
     loopbacks        = local.lb_loopbacks
     data_gateway     = local.data_gateway
     hc_ranges        = var.health_check_ranges
-    decrypt          = local.decrypt
   })
 }
 

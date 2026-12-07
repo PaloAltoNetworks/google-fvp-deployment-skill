@@ -1,59 +1,39 @@
 # -------------------------------------------------------------------------------------
 # SSL Forward Proxy certificates (in-line mode + ssl_decryption = true only).
 #
-#   root CA                                   <- clients must TRUST this
-#     decrypt_root = "local": tls_self_signed_cert on this laptop (no cost)
-#     decrypt_root = "cas"  : Google Certificate Authority Service (ENTERPRISE, billed)
-#     └─ forward-trust CA (key from tls_private_key, CA:TRUE, keyCertSign/cRLSign;
-#        no further CAs: pathlen 0 (cas) / root pathlen 1 (local))
-#                                             <- the firewall signs site certificates
-#   forward-untrust CA (self-signed)          <- clients must NOT trust this
+# decrypt_cert_source = "local" (default, POC / POV): Terraform's tls provider creates
+#   root CA (RSA 4096, pathlen 1)            <- workloads must TRUST this
+#     └─ forward-trust CA (CA:TRUE)          <- the firewall signs site certificates
+#   forward-untrust CA (self-signed)         <- workloads must NOT trust this
+# and ./configure-ngfw.sh certs imports them into every firewall over the XML API (PAN-OS
+# then stores the keys encrypted with its master key) and wires ssl-decrypt + the rule.
 #
-# The root certificate (no key), forward-trust + forward-untrust (with keys) are rendered
-# into bootstrap.xml, so every firewall - including autoscaled ones - boots ready to
-# decrypt. Verified on PAN-OS 11.1.4: plain PEM keys in bootstrap.xml are encrypted with
-# the master key on commit, minimal certificate entries are accepted, and the root entry
-# completes the chain.
+# decrypt_cert_source = "manual": Terraform creates NO certificates. The customer creates
+# them on the firewall (PAN-OS self-signed CA, or a CSR signed by the enterprise PKI -
+# best practice for production), or pushes them from Panorama / Strata Cloud Manager.
+# ./configure-ngfw.sh certs then only checks them and creates the decryption rule.
+# See the README section "SSL decryption: choosing the forward-trust certificate".
 #
-# SECURITY: the forward-trust private key (bootstrap bucket + Terraform state) can mint
-# certificates every client trusts. With decrypt_root = "local" the ROOT private key is
-# in the Terraform state too. Keep producer/terraform.tfstate private.
+# Never in bootstrap.xml: PAN-OS keeps a private key from bootstrap.xml as plain PEM and
+# EVERY commit then fails ("Certificate 'ngfw-forward-trust' failed to load: can't get
+# key", PAN-OS 12.2.3).
+#
+# The forward-trust CA has no explicit "pathlen:0" (the tls provider treats 0 as unset);
+# the root's pathlen:1 still makes any CA issued below forward-trust fail validation in
+# clients that enforce the root's constraints (OpenSSL, Go).
+#
+# SECURITY (local): the root and forward-trust private keys are in the Terraform state
+# (and the forward-trust key on the firewalls). Keep producer/terraform.tfstate private.
+# Firewalls the autoscaler adds later need ./configure-ngfw.sh certs again.
 # -------------------------------------------------------------------------------------
 
 locals {
-  decrypt_local = local.ssl_decryption && var.decrypt_root == "local"
-  decrypt_cas   = local.ssl_decryption && var.decrypt_root == "cas"
-  create_cas    = local.decrypt_cas && var.cas_create_pool
+  decrypt_local = local.ssl_decryption && var.decrypt_cert_source == "local"
 
-  cas_location = var.cas_location != "" ? var.cas_location : var.region
-  # New pools/CAs get a random suffix: CAS never allows a deleted pool or CA name to be
-  # reused in the same project + location, so fixed names would break deploy-after-destroy.
-  cas_suffix    = local.create_cas ? random_id.cas[0].hex : ""
-  cas_pool_name = local.create_cas ? "${local.prefix}ngfw-decrypt-${local.cas_suffix}" : var.cas_pool_name
-  cas_root_id   = "${local.prefix}ngfw-root-${local.cas_suffix}"
-
-  # Root CA certificate (PEM) the workloads must trust.
-  decrypt_root_ca_pem = (
-    local.decrypt_local ? tls_self_signed_cert.root[0].cert_pem :
-    local.create_cas ? google_privateca_certificate_authority.root[0].pem_ca_certificates[0] :
-    local.decrypt_cas ? element(google_privateca_certificate.forward_trust[0].pem_certificate_chain, length(google_privateca_certificate.forward_trust[0].pem_certificate_chain) - 1) :
-    ""
-  )
-  forward_trust_cert_pem = (
-    local.decrypt_local ? tls_locally_signed_cert.forward_trust[0].cert_pem :
-    local.decrypt_cas ? google_privateca_certificate.forward_trust[0].pem_certificate :
-    ""
-  )
+  decrypt_root_ca_pem    = local.decrypt_local ? tls_self_signed_cert.root[0].cert_pem : ""
+  forward_trust_cert_pem = local.decrypt_local ? tls_locally_signed_cert.forward_trust[0].cert_pem : ""
 }
 
-# ---------------------------------------------------------------- forward-trust key (both modes)
-resource "tls_private_key" "forward_trust" {
-  count     = local.ssl_decryption ? 1 : 0
-  algorithm = "RSA"
-  rsa_bits  = 2048
-}
-
-# ================================================================ decrypt_root = "local"
 resource "tls_private_key" "root" {
   count     = local.decrypt_local ? 1 : 0
   algorithm = "RSA"
@@ -75,6 +55,12 @@ resource "tls_self_signed_cert" "root" {
   }
 }
 
+resource "tls_private_key" "forward_trust" {
+  count     = local.decrypt_local ? 1 : 0
+  algorithm = "RSA"
+  rsa_bits  = 2048
+}
+
 resource "tls_cert_request" "forward_trust" {
   count           = local.decrypt_local ? 1 : 0
   private_key_pem = tls_private_key.forward_trust[0].private_key_pem
@@ -86,9 +72,6 @@ resource "tls_cert_request" "forward_trust" {
 }
 
 resource "tls_locally_signed_cert" "forward_trust" {
-  # The tls provider cannot emit an explicit "pathlen:0" (0 means "unset"), so this cert
-  # shows plain CA:TRUE. The limit is still enforced: the root carries pathlen:1, so any
-  # CA issued below the forward-trust CA fails chain validation (verified with openssl).
   count                 = local.decrypt_local ? 1 : 0
   cert_request_pem      = tls_cert_request.forward_trust[0].cert_request_pem
   ca_private_key_pem    = tls_private_key.root[0].private_key_pem
@@ -99,131 +82,16 @@ resource "tls_locally_signed_cert" "forward_trust" {
   allowed_uses          = ["cert_signing", "crl_signing"]
 }
 
-# ================================================================ decrypt_root = "cas"
-resource "random_id" "cas" {
-  count       = local.create_cas ? 1 : 0
-  byte_length = 3
-}
-
-# ENTERPRISE tier: google_privateca_certificate cannot be used with a DEVOPS pool
-# (DevOps certificates are not stored, so Terraform cannot read them back).
-# Billing: a CA is billed while it exists (enabled, staged or disabled); deleting it stops
-# the charge. ./destroy.sh deletes it immediately (skip_grace_period) and then the pool.
-resource "google_privateca_ca_pool" "decrypt" {
-  count    = local.create_cas ? 1 : 0
-  name     = local.cas_pool_name
-  location = local.cas_location
-  tier     = "ENTERPRISE"
-
-  publishing_options {
-    publish_ca_cert = true
-    publish_crl     = false
-  }
-}
-
-resource "google_privateca_certificate_authority" "root" {
-  count                    = local.create_cas ? 1 : 0
-  pool                     = google_privateca_ca_pool.decrypt[0].name
-  certificate_authority_id = local.cas_root_id
-  location                 = local.cas_location
-  type                     = "SELF_SIGNED"
-  lifetime                 = "${var.decrypt_root_ca_lifetime_days * 86400}s"
-
-  config {
-    subject_config {
-      subject {
-        organization = var.decrypt_organization
-        common_name  = "${var.decrypt_organization} NGFW Decryption Root CA"
-      }
-    }
-    x509_config {
-      ca_options {
-        is_ca                  = true
-        max_issuer_path_length = 1
-      }
-      key_usage {
-        base_key_usage {
-          cert_sign = true
-          crl_sign  = true
-        }
-        extended_key_usage {
-          server_auth = true
-        }
-      }
-    }
-  }
-
-  key_spec {
-    algorithm = "RSA_PKCS1_4096_SHA256"
-  }
-
-  # POC friendly: ./destroy.sh deletes the CA immediately (no 30-day grace period, no
-  # billing afterwards). Set deletion_protection = true for production.
-  deletion_protection                    = false
-  skip_grace_period                      = true
-  ignore_active_certificates_on_deletion = true
-}
-
-resource "google_privateca_certificate" "forward_trust" {
-  count                 = local.decrypt_cas ? 1 : 0
-  name                  = "${local.prefix}ngfw-forward-trust-${substr(sha256(tls_private_key.forward_trust[0].public_key_pem), 0, 8)}"
-  pool                  = local.cas_pool_name
-  location              = local.cas_location
-  certificate_authority = local.create_cas ? google_privateca_certificate_authority.root[0].certificate_authority_id : null
-  lifetime              = "${var.decrypt_cert_lifetime_days * 86400}s"
-
-  # CA extensions set explicitly. pathlen 0: the firewall may issue site certificates
-  # (what SSL Forward Proxy does), but no further CAs.
-  config {
-    subject_config {
-      subject {
-        common_name  = var.decrypt_ca_common_name
-        organization = var.decrypt_organization
-      }
-    }
-    x509_config {
-      ca_options {
-        is_ca                       = true
-        max_issuer_path_length      = 0
-        zero_max_issuer_path_length = true
-      }
-      key_usage {
-        base_key_usage {
-          cert_sign = true
-          crl_sign  = true
-        }
-        extended_key_usage {
-          server_auth = true
-        }
-      }
-    }
-    public_key {
-      format = "PEM"
-      key    = base64encode(tls_private_key.forward_trust[0].public_key_pem)
-    }
-  }
-
-  lifecycle {
-    precondition {
-      condition     = var.cas_create_pool || var.cas_pool_name != ""
-      error_message = "cas_create_pool = false needs cas_pool_name (an existing ENTERPRISE CA pool whose issuance policy allows CA certificates)."
-    }
-  }
-
-  depends_on = [google_privateca_certificate_authority.root]
-}
-
-# ================================================================ forward-untrust (both modes)
 # Presented when the upstream server certificate is NOT trusted; clients must NOT trust
 # it, so users get a browser warning instead of a silently re-signed bad certificate.
 resource "tls_private_key" "forward_untrust" {
-  count     = local.ssl_decryption ? 1 : 0
+  count     = local.decrypt_local ? 1 : 0
   algorithm = "RSA"
   rsa_bits  = 2048
 }
 
 resource "tls_self_signed_cert" "forward_untrust" {
-  count                 = local.ssl_decryption ? 1 : 0
+  count                 = local.decrypt_local ? 1 : 0
   private_key_pem       = tls_private_key.forward_untrust[0].private_key_pem
   is_ca_certificate     = true
   validity_period_hours = var.decrypt_cert_lifetime_days * 24
@@ -237,12 +105,27 @@ resource "tls_self_signed_cert" "forward_untrust" {
 
 # ---------------------------------------------------------------- outputs
 output "decryption" {
-  description = "SSL Forward Proxy. Install root_ca_pem in the trust store of every inspected workload."
+  description = "SSL Forward Proxy. local: install root_ca_pem in the trust store of every inspected workload."
   value = {
     enabled          = local.ssl_decryption
-    root             = local.ssl_decryption ? var.decrypt_root : ""
-    cas_pool         = local.decrypt_cas ? "projects/${var.project_id}/locations/${local.cas_location}/caPools/${local.cas_pool_name}" : ""
-    forward_trust_cn = local.ssl_decryption ? var.decrypt_ca_common_name : ""
+    cert_source      = local.ssl_decryption ? var.decrypt_cert_source : ""
+    forward_trust_cn = local.decrypt_local ? var.decrypt_ca_common_name : ""
     root_ca_pem      = local.decrypt_root_ca_pem
   }
+}
+
+# Read by ./configure-ngfw.sh certs, which imports these into every firewall through the
+# XML API (PAN-OS then stores the keys encrypted with its master key). Never printed.
+# null with decrypt_cert_source = "manual".
+output "decryption_bundle" {
+  description = "SSL decryption certificates + keys for configure-ngfw.sh (sensitive)"
+  sensitive   = true
+  value = local.decrypt_local ? {
+    root_ca_pem              = local.decrypt_root_ca_pem
+    forward_trust_cert_pem   = local.forward_trust_cert_pem
+    forward_trust_key_pem    = tls_private_key.forward_trust[0].private_key_pem
+    forward_untrust_cert_pem = tls_self_signed_cert.forward_untrust[0].cert_pem
+    forward_untrust_key_pem  = tls_private_key.forward_untrust[0].private_key_pem
+    forward_trust_cn         = var.decrypt_ca_common_name
+  } : null
 }

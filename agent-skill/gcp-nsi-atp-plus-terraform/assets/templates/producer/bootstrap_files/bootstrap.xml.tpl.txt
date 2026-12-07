@@ -1,12 +1,9 @@
 <?xml version="1.0"?>
 <!--
   VM-Series bootstrap.xml for NSI (packet mirroring or packet intercept) - Terraform template.
-  With decrypt != null (in-line + ssl_decryption) it also carries the forward-trust CA
-  (signed by the local or CAS root), the forward-untrust CA, the root CA and an enabled SSL Forward
-  Proxy decryption rule (data -> data, service-https).
   producer/main.tf renders it with templatefile() and uploads it to
   gs://<bootstrap-bucket>/config/bootstrap.xml BEFORE the firewall instance group exists,
-  so every firewall (including ones the autoscaler adds later) boots fully configured.
+  so every firewall (including ones the autoscaler adds later) boots with the base config.
 
   Rendered values (never edit the rendered file by hand):
     config_version    PAN-OS config version (var.panos_config_version, default from the image name)
@@ -24,13 +21,15 @@
   Every rulebase <entry> MUST carry a uuid attribute: PAN-OS 11.1 boots without it but then
   rejects EVERY later commit ("Validation Error: no UUID found for rule ..."). Fixed UUIDs
   keep all firewalls in the group identical. Verified on PAN-OS 11.1.4.
--->
-<!--
-  Verified on PAN-OS 11.1.4 (step-0 test, see references/troubleshooting.md):
-    * a certificate's private key element may be given as PLAIN PEM in config; PAN-OS
-      encrypts it with the master key on commit (stored as -AQ==...) and the key works
-      (PKCS12 export).
-    * a -AQ== value encrypted on another VM-Series (default master key) also works.
+
+  Content updates: update-schedule installs threat/app content every 30 min, antivirus hourly
+  and WildFire every minute, so autoscaled firewalls stay current without manual steps.
+  Format verified on PAN-OS 12.2.3; ./configure-ngfw.sh content installs the latest at once.
+
+  NO certificates / private keys here. PAN-OS keeps a private key from bootstrap.xml as
+  plain PEM and EVERY commit then fails ("Certificate ... failed to load: can't get key";
+  seen on PAN-OS 12.2.3). SSL decryption certificates are imported through the XML API by
+  ./configure-ngfw.sh certs, which makes PAN-OS store the keys encrypted.
 -->
 <config version="${config_version}" urldb="paloaltonetworks">
   <mgt-config>
@@ -106,46 +105,6 @@
         <scheduled>yes</scheduled>
       </report>
     </botnet>
-%{ if decrypt != null ~}
-    <certificate>
-      <entry name="decrypt-root-ca">
-        <common-name>decrypt-root-ca</common-name>
-        <algorithm>RSA</algorithm>
-        <ca>yes</ca>
-        <public-key>${trimspace(replace(replace(decrypt.root_ca_pem, "&", "&amp;"), "<", "&lt;"))}
-</public-key>
-      </entry>
-      <entry name="ngfw-forward-trust">
-        <common-name>${replace(replace(decrypt.trust_cn, "&", "&amp;"), "<", "&lt;")}</common-name>
-        <algorithm>RSA</algorithm>
-        <ca>yes</ca>
-        <public-key>${trimspace(decrypt.trust_cert_pem)}
-</public-key>
-        <private-key>${trimspace(decrypt.trust_key_pem)}
-</private-key>
-      </entry>
-      <entry name="ngfw-forward-untrust">
-        <common-name>ngfw-forward-untrust</common-name>
-        <algorithm>RSA</algorithm>
-        <ca>yes</ca>
-        <public-key>${trimspace(decrypt.untrust_cert_pem)}
-</public-key>
-        <private-key>${trimspace(decrypt.untrust_key_pem)}
-</private-key>
-      </entry>
-    </certificate>
-    <ssl-decrypt>
-      <forward-trust-certificate>
-        <rsa>ngfw-forward-trust</rsa>
-      </forward-trust-certificate>
-      <forward-untrust-certificate>
-        <rsa>ngfw-forward-untrust</rsa>
-      </forward-untrust-certificate>
-      <trusted-root-CA>
-        <member>decrypt-root-ca</member>
-      </trusted-root-CA>
-    </ssl-decrypt>
-%{ endif ~}
   </shared>
   <devices>
     <entry name="localhost.localdomain">
@@ -376,13 +335,27 @@
           <update-schedule>
             <threats>
               <recurring>
-                <weekly>
-                  <day-of-week>wednesday</day-of-week>
-                  <at>01:02</at>
-                  <action>download-only</action>
-                </weekly>
+                <every-30-mins>
+                  <at>2</at>
+                  <action>download-and-install</action>
+                </every-30-mins>
               </recurring>
             </threats>
+            <anti-virus>
+              <recurring>
+                <hourly>
+                  <at>4</at>
+                  <action>download-and-install</action>
+                </hourly>
+              </recurring>
+            </anti-virus>
+            <wildfire>
+              <recurring>
+                <every-min>
+                  <action>download-and-install</action>
+                </every-min>
+              </recurring>
+            </wildfire>
           </update-schedule>
           <timezone>US/Pacific</timezone>
           <service>
@@ -549,45 +522,6 @@
                 </entry>
               </rules>
             </security>
-%{ if decrypt != null ~}
-            <decryption>
-              <rules>
-                <entry name="decryption" uuid="6ab6271d-e709-4e69-a34d-578caf0dc97e">
-                  <type>
-                    <ssl-forward-proxy/>
-                  </type>
-                  <category>
-                    <member>any</member>
-                  </category>
-                  <service>
-                    <member>service-https</member>
-                  </service>
-                  <from>
-                    <member>data</member>
-                  </from>
-                  <to>
-                    <member>data</member>
-                  </to>
-                  <source>
-                    <member>any</member>
-                  </source>
-                  <destination>
-                    <member>any</member>
-                  </destination>
-                  <source-user>
-                    <member>any</member>
-                  </source-user>
-                  <source-hip>
-                    <member>any</member>
-                  </source-hip>
-                  <destination-hip>
-                    <member>any</member>
-                  </destination-hip>
-                  <action>decrypt</action>
-                </entry>
-              </rules>
-            </decryption>
-%{ endif ~}
             <default-security-rules>
               <rules/>
             </default-security-rules>

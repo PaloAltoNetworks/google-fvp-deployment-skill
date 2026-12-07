@@ -11,6 +11,9 @@
 #       forwarding-rule IPs as loopbacks, then creates the firewalls) -> read
 #       DEPLOYMENT_GROUP from producer outputs -> export TF_VAR_deployment_group ->
 #       consumer apply -> ./verify-ngfw.sh --no-health (config check).
+# Then (firewalls boot in 10-15 min): ./verify-ngfw.sh --configure --wait
+#       = all checks, then ./configure-ngfw.sh all (SSL decryption certificates through the
+#       XML API, content update schedule, latest threat / antivirus / WildFire content).
 # Set AUTO_APPROVE=1 to skip the interactive "yes" prompts (not recommended).
 # Full guide (prerequisites, IAM roles, ATP Plus setup): the README of the
 # agent-skills-google-cloud-nsi-ATP-plus project. ATP Plus checklist: POST-DEPLOY-ATP-PLUS.md
@@ -100,11 +103,6 @@ producer() {
   project="$(tfvar "$ROOT/producer" project_id)"
   local apis=(compute.googleapis.com iam.googleapis.com storage.googleapis.com
     monitoring.googleapis.com networksecurity.googleapis.com cloudresourcemanager.googleapis.com)
-  # SSL Forward Proxy with root_ca = cas: the forward-trust CA is issued by Certificate
-  # Authority Service. root_ca = local needs no extra API (Terraform signs it locally).
-  grep -Eq '^[[:space:]]*ssl_decryption[[:space:]]*=[[:space:]]*true' "$ROOT/producer/terraform.tfvars" \
-    && grep -Eq '^[[:space:]]*decrypt_root[[:space:]]*=[[:space:]]*"cas"' "$ROOT/producer/terraform.tfvars" \
-    && apis+=(privateca.googleapis.com)
   [ "$mode" = "apply" ] && enable_apis "$project" "${apis[@]}"
   ensure_ssh_key
   ensure_admin_password
@@ -171,11 +169,16 @@ if [ "$ACTION" != "plan" ]; then
   has_consumer && { info "Consumer outputs:"; terraform -chdir="$ROOT/consumer" output -raw SET_ENV_VARS 2>/dev/null || true; }
   if has_producer && [ "$ACTION" != "consumer" ] && [ -x "$ROOT/verify-ngfw.sh" ]; then
     info "Checking the firewall configuration (loopbacks = internal LB forwarding-rule IPs)"
-    "$ROOT/verify-ngfw.sh" --no-health || warn "verify-ngfw.sh reported a problem - see above."
-    info "Firewalls need 10-15 min to boot. Then run ./verify-ngfw.sh to confirm the LB backends are healthy."
+    "$ROOT/verify-ngfw.sh" --no-health --no-api || warn "verify-ngfw.sh reported a problem - see above."
+    info "Firewalls need 10-15 min to boot. Next step (waits for them, checks everything, then"
+    info "uploads the SSL decryption certificates and installs the latest threat / antivirus /"
+    info "WildFire content):  ./verify-ngfw.sh --configure --wait"
   fi
   has_producer && info "Firewall admin login: ssh -i keys/panw_admin admin@<mgmt-ip>  (web UI password: keys/admin_password)"
-  if has_producer && grep -Eq '^[[:space:]]*ssl_decryption[[:space:]]*=[[:space:]]*true' "$ROOT/producer/terraform.tfvars"; then
+  if has_producer && grep -Eq '^[[:space:]]*ssl_decryption[[:space:]]*=[[:space:]]*true' "$ROOT/producer/terraform.tfvars" \
+      && grep -Eq '^[[:space:]]*decrypt_cert_source[[:space:]]*=[[:space:]]*"manual"' "$ROOT/producer/terraform.tfvars"; then
+    warn "SSL decryption with customer-managed certificates (decrypt_cert_source = manual): create the Forward Trust / Forward Untrust certificates on the firewalls (or push them from Panorama / Strata Cloud Manager) - README section 'SSL decryption: choosing the forward-trust certificate' - then run ./configure-ngfw.sh certs."
+  elif has_producer && grep -Eq '^[[:space:]]*ssl_decryption[[:space:]]*=[[:space:]]*true' "$ROOT/producer/terraform.tfvars"; then
     mkdir -p "$ROOT/keys"
     if terraform -chdir="$ROOT/producer" output -json decryption 2>/dev/null \
         | python3 -c 'import json,sys; print(json.load(sys.stdin)["root_ca_pem"].strip())' >"$ROOT/keys/ngfw-decrypt-root-ca.pem" 2>/dev/null \

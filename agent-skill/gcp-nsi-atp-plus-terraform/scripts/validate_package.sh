@@ -39,15 +39,8 @@ if [ -f "$PKG/producer/main.tf" ]; then
     cat >"$rt/main.tf" <<'TFEOF'
 variable "zones" { type = list(string) }
 variable "cidr" { type = string }
-variable "decrypt" {
-  type    = bool
-  default = false
-}
 locals {
   lbs = [for i, z in var.zones : { index = i + 1, zone = z, ip = cidrhost(var.cidr, 11 + i) }]
-  # Dummy PEM-shaped values: only structure is validated here (real ones come from tls / CAS).
-  pem = "-----BEGIN CERTIFICATE-----\nMIIBdummy\n-----END CERTIFICATE-----\n"
-  key = "-----BEGIN RSA PRIVATE KEY-----\nMIIEdummy\n-----END RSA PRIVATE KEY-----\n"
 }
 output "xml" {
   value = templatefile("${path.module}/bootstrap.xml.tpl", {
@@ -57,10 +50,6 @@ output "xml" {
     loopbacks        = local.lbs
     data_gateway     = cidrhost(var.cidr, 1)
     hc_ranges        = ["35.191.0.0/16", "130.211.0.0/22", "209.85.152.0/22", "209.85.204.0/22"]
-    decrypt = var.decrypt ? {
-      root_ca_pem = local.pem, trust_cert_pem = local.pem, trust_key_pem = local.key,
-      untrust_cert_pem = local.pem, untrust_key_pem = local.key, trust_cn = "NGFW Forward Trust CA & Co <x>"
-    } : null
   })
 }
 TFEOF
@@ -95,45 +84,23 @@ print(" ".join(e.get("name") for e in r.findall(".//rulebase/*/rules/entry") if 
       fi
     done
     [ "$rendered_ok" = 1 ] && ok "bootstrap.xml.tpl renders (3 and 4 zones): loopbacks = LB IPs .11+, default route via .1"
-    # Decryption variant (in-line + ssl_decryption): certificates, ssl-decrypt, decryption rule.
-    if xml="$(terraform -chdir="$rt" apply -auto-approve -input=false -state="$rt/sd.tfstate" \
-                -var 'zones=["a","b","c"]' -var cidr=10.0.1.0/28 -var decrypt=true >/dev/null 2>&1 \
-              && terraform -chdir="$rt" output -state="$rt/sd.tfstate" -raw xml 2>/dev/null)"; then
-      dec_ok=1
-      if command -v xmllint >/dev/null 2>&1; then
-        printf '%s' "$xml" | xmllint --noout - 2>/dev/null || { bad "decryption bootstrap.xml is not well-formed XML"; dec_ok=0; }
-      fi
-      res="$(printf '%s' "$xml" | python3 -c '
-import sys, xml.etree.ElementTree as ET
-r = ET.fromstring(sys.stdin.read())
-certs = {e.get("name"): e for e in r.findall("./shared/certificate/entry")}
-need = {"decrypt-root-ca": False, "ngfw-forward-trust": True, "ngfw-forward-untrust": True}
-out = []
-for n, haskey in need.items():
-    e = certs.get(n)
-    if e is None: out.append("missing cert " + n); continue
-    if (e.find("private-key") is not None) != haskey: out.append("wrong key presence " + n)
-sd = r.find("./shared/ssl-decrypt")
-if sd is None or sd.findtext("forward-trust-certificate/rsa") != "ngfw-forward-trust" \
-   or sd.findtext("forward-untrust-certificate/rsa") != "ngfw-forward-untrust":
-    out.append("ssl-decrypt not wired")
-rules = r.findall(".//rulebase/decryption/rules/entry")
-if len(rules) != 1 or not rules[0].get("uuid") or rules[0].find("type/ssl-forward-proxy") is None \
-   or rules[0].findtext("disabled") == "yes":
-    out.append("decryption rule missing/disabled/without uuid")
-if certs.get("ngfw-forward-trust") is not None and "&" not in (certs["ngfw-forward-trust"].findtext("common-name") or ""):
-    out.append("common-name escaping")
-print("; ".join(out))')"
-      [ -z "$res" ] || { bad "decryption bootstrap.xml: $res"; dec_ok=0; }
-      [ "$dec_ok" = 1 ] && ok "bootstrap.xml.tpl renders with SSL decryption: root CA + forward-trust/untrust CAs, ssl-decrypt, enabled decryption rule (uuid)"
+    xml3="$(terraform -chdir="$rt" output -state="$rt/s3.tfstate" -raw xml 2>/dev/null)"
+    # PAN-OS keeps a bootstrap private key as plain PEM and every commit fails - certificates
+    # are imported by configure-ngfw.sh through the XML API instead.
+    if printf '%s' "$xml3" | grep -qE '<private-key>|<certificate>|BEGIN [A-Z ]*PRIVATE KEY'; then
+      bad "rendered bootstrap.xml contains certificates / private keys (commits would fail)"
     else
-      bad "bootstrap.xml.tpl failed to render with SSL decryption"
+      ok "rendered bootstrap.xml carries no certificates / private keys"
     fi
-    # Mirroring / no-decryption variant must carry NO certificate or decryption section.
-    if printf '%s' "$(terraform -chdir="$rt" output -state="$rt/s3.tfstate" -raw xml 2>/dev/null)" | grep -qE '<ssl-decrypt>|<decryption>|<private-key>'; then
-      bad "bootstrap.xml without decryption contains certificate/decryption config"
+    if printf '%s' "$xml3" | python3 -c '
+import sys, xml.etree.ElementTree as ET
+us = ET.fromstring(sys.stdin.read()).find(".//update-schedule")
+sys.exit(0 if us is not None and all("download-and-install" in "".join(us.find(t).itertext())
+         for t in ("threats", "anti-virus", "wildfire") if us.find(t) is not None)
+         and all(us.find(t) is not None for t in ("threats", "anti-virus", "wildfire")) else 1)' 2>/dev/null; then
+      ok "update-schedule: threats, antivirus, WildFire download-and-install"
     else
-      ok "bootstrap.xml without decryption has no certificates / decryption rule"
+      bad "update-schedule for threats / antivirus / WildFire missing"
     fi
     rm -rf "$rt"
   fi
@@ -148,7 +115,7 @@ fi
 
 echo "scripts"
 SCRIPTS="deploy.sh destroy.sh"
-[ -f "$PKG/producer/main.tf" ] && SCRIPTS="$SCRIPTS verify-ngfw.sh"
+[ -f "$PKG/producer/main.tf" ] && SCRIPTS="$SCRIPTS verify-ngfw.sh configure-ngfw.sh"
 for s in $SCRIPTS; do
   [ -f "$PKG/$s" ] || { bad "$s missing"; continue; }
   bash -n "$PKG/$s" && ok "$s syntax" || bad "$s syntax"

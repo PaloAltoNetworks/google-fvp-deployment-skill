@@ -11,16 +11,26 @@
 #   2. actual LB IPs       - terraform output forwarding_rule_ips, else gcloud forwarding-rules list
 #   3. uploaded file       - gs://<bucket>/config/bootstrap.xml contains those IPs + gateway
 #   2b. inspection mode    - intercept / mirroring deployment group; with SSL decryption:
-#                            forward-trust CA chains to the root CA, expiry, decryption rule
+#                            forward-trust CA chains to the root CA, expiry; no keys in the bucket
 #   4. LB backend health   - gcloud compute backend-services get-health
-#   5. (--ssh) on each firewall: show interface / routes / ssl-decrypt (read-only commands)
+#   5. on-box status (XML API, read-only, needs the admin password): last commit result,
+#      PAN-OS, licences, content versions, update schedule, decryption certificates
+#      (keys stored encrypted), ssl-decrypt, decryption rule  -> ./configure-ngfw.sh status
+#   6. (--ssh) on each firewall: show interface / routes / ssl-decrypt (read-only commands)
 #
 # Usage:
-#   ./verify-ngfw.sh                 all checks (run 10-15 min after apply)
+#   ./verify-ngfw.sh                 all checks (run 10-15 min after apply) - READ-ONLY
 #   ./verify-ngfw.sh --no-health     skip the backend health check (right after apply)
+#   ./verify-ngfw.sh --no-api        skip section 5 (no admin password needed)
+#   ./verify-ngfw.sh --configure     if every check above passes: ./configure-ngfw.sh all
+#                                    (upload decryption certificates, content update schedule,
+#                                    install the latest threat / antivirus / WildFire content)
+#   ./verify-ngfw.sh --configure --wait
+#                                    right after apply: wait for the firewalls to boot first
 #   ./verify-ngfw.sh --ssh           also log in to every firewall (keys/panw_admin), show commands only
 #   ./verify-ngfw.sh --project P --region R --prefix X
 #                                    no terraform state needed: read everything with gcloud
+#   Options after --configure are passed to configure-ngfw.sh (e.g. --disable-decryption).
 # Exit code: number of failed checks (0 = all good).
 # =====================================================================================
 set -uo pipefail
@@ -29,18 +39,28 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PRODUCER="$ROOT/producer"
 CHECK_HEALTH=1
 DO_SSH=0
+DO_API=1
+CONFIGURE=0
+WAIT=0
+CONF_ARGS=()
 PROJECT="" REGION="" PREFIX="" PREFIX_SET=0
 SSH_KEY="${SSH_KEY:-$ROOT/keys/panw_admin}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-health) CHECK_HEALTH=0 ;;
+    --no-api)    DO_API=0 ;;
     --ssh)       DO_SSH=1 ;;
+    --wait)      WAIT=1 ;;
+    --configure) CONFIGURE=1 ;;
+    --disable-decryption|--enable-decryption|--from-bucket|--force)
+                 CONF_ARGS+=("$1") ;;
+    --bucket)    CONF_ARGS+=("$1" "${2:?--bucket needs a value}"); shift ;;
     --project)   PROJECT="${2:?--project needs a value}"; shift ;;
     --region)    REGION="${2:?--region needs a value}"; shift ;;
     --prefix)    PREFIX="${2-}"; PREFIX_SET=1; shift ;;
     --ssh-key)   SSH_KEY="${2:?--ssh-key needs a value}"; shift ;;
-    -h|--help)   sed -n '2,23p' "$0"; exit 0 ;;
+    -h|--help)   sed -n '2,36p' "$0"; exit 0 ;;
     *) echo "unknown option: $1 (see --help)" >&2; exit 64 ;;
   esac
   shift
@@ -180,38 +200,46 @@ elif [ -n "$DG_MIR" ]; then
 else
   note "no ${P}deployment-group found (gcloud network-security ... needs a recent gcloud)"
 fi
-if [ -n "$XML" ] && printf '%s' "$XML" | grep -q '<ssl-decrypt>'; then
-  [ "$MODE" = "mirroring" ] && bad "bootstrap.xml enables SSL decryption but the deployment is packet MIRRORING (cannot decrypt a copy)"
-  # Check the forward-trust certificate against the root CA carried in the same file.
-  # Only certificates are extracted - private keys are never written or printed.
-  printf '%s' "$XML" | python3 -c '
-import sys, subprocess, tempfile, os, xml.etree.ElementTree as ET
-r = ET.fromstring(sys.stdin.read())
-c = {e.get("name"): e for e in r.findall("./shared/certificate/entry")}
+SSL_TF="$(sed -n 's/^[[:space:]]*ssl_decryption[[:space:]]*=[[:space:]]*\([a-z]*\).*/\1/p' "$PRODUCER/terraform.tfvars" 2>/dev/null | head -1)"
+if [ -n "$XML" ] && printf '%s' "$XML" | grep -q '<private-ke[y]>'; then
+  # Packages built before configure-ngfw.sh put the keys into bootstrap.xml: PAN-OS keeps
+  # them as plain PEM and every commit fails ("... failed to load: can't get key").
+  # Section 5 shows whether the running firewalls are already fixed.
+  note "bootstrap.xml in the bucket carries private keys (package built before configure-ngfw.sh):"
+  note "  every NEW firewall booted from it fails its commits until: ./configure-ngfw.sh certs --from-bucket"
+  note "  rebuild the package and run ./deploy.sh producer to remove the keys from the bucket"
+  [ -z "$SSL_TF" ] && SSL_TF=bucket
+fi
+CERT_SRC="$(sed -n 's/^[[:space:]]*decrypt_cert_source[[:space:]]*=[[:space:]]*"\([a-z]*\)".*/\1/p' "$PRODUCER/terraform.tfvars" 2>/dev/null | head -1)"
+if [ "$SSL_TF" = "true" ] && [ "$CERT_SRC" = "manual" ]; then
+  note "SSL decryption with customer-managed certificates (decrypt_cert_source = manual) - on-box state in section 5"
+  note "create them per the README section 'SSL decryption: choosing the forward-trust certificate', then ./configure-ngfw.sh certs"
+elif [ "$SSL_TF" = "true" ] && [ "$MODE" != "mirroring" ]; then
+  # Certificates come from terraform output decryption_bundle and are imported by
+  # configure-ngfw.sh; check the chain and expiry here (certificates only, never keys).
+  tfout decryption_bundle | python3 -c '
+import sys, json, subprocess, tempfile, os
+try: b = json.loads(sys.stdin.read() or "null")
+except Exception: b = None
 def ok(m): print("  \033[1;32m[OK]\033[0m   " + m)
-def bad(m): print("  \033[1;31m[FAIL]\033[0m " + m); sys.exit(3)
-for n in ("decrypt-root-ca", "ngfw-forward-trust", "ngfw-forward-untrust"):
-    if n not in c: bad("certificate " + n + " missing")
-if c["decrypt-root-ca"].find("private-key") is not None: bad("decrypt-root-ca must not carry a private key")
-for n in ("ngfw-forward-trust", "ngfw-forward-untrust"):
-    if c[n].find("private-key") is None: bad(n + " has no private key")
+def note(m): print("  \033[1;33m[INFO]\033[0m " + m)
+if not b: note("terraform output decryption_bundle not available (producer not applied from this package?)"); sys.exit(0)
 d = tempfile.mkdtemp()
 root = os.path.join(d, "root.pem"); ft = os.path.join(d, "ft.pem")
-open(root, "w").write(c["decrypt-root-ca"].findtext("public-key"))
-open(ft, "w").write(c["ngfw-forward-trust"].findtext("public-key"))
+open(root, "w").write(b["root_ca_pem"]); open(ft, "w").write(b["forward_trust_cert_pem"])
 v = subprocess.run(["openssl", "verify", "-CAfile", root, ft], capture_output=True, text=True)
-if v.returncode != 0: bad("forward-trust does not chain to the root CA: " + (v.stderr or v.stdout).strip()[:200])
+if v.returncode != 0:
+    print("  \033[1;31m[FAIL]\033[0m forward-trust does not chain to the root CA: " + (v.stderr or v.stdout).strip()[:200]); sys.exit(3)
 ok("forward-trust CA chains to the root CA")
 end = subprocess.run(["openssl", "x509", "-in", ft, "-noout", "-enddate"], capture_output=True, text=True).stdout.strip()
 ok("forward-trust " + end.replace("notAfter=", "valid until "))
-if subprocess.run(["openssl", "x509", "-in", ft, "-noout", "-checkend", str(30 * 86400)]).returncode != 0:
-    print("  \033[1;33m[INFO]\033[0m forward-trust expires within 30 days - re-apply and replace the firewalls")
-rules = r.findall(".//rulebase/decryption/rules/entry")
-if not rules or rules[0].find("type/ssl-forward-proxy") is None: bad("no ssl-forward-proxy decryption rule")
-state = "DISABLED" if rules[0].findtext("disabled") == "yes" else "enabled"
-ok("decryption rule %s (%s)" % (rules[0].get("name"), state))
+if subprocess.run(["openssl", "x509", "-in", ft, "-noout", "-checkend", str(30 * 86400)], capture_output=True).returncode != 0:
+    note("forward-trust expires within 30 days - re-apply, then ./configure-ngfw.sh certs")
 ' || FAIL=$((FAIL + 1))
-  note "workloads must trust the root CA (keys/ngfw-decrypt-root-ca.pem): terraform -chdir=producer output -json decryption (root_ca_pem)"
+  note "certificates are imported by ./configure-ngfw.sh certs (section 5 shows the on-box state)"
+  note "workloads must trust the root CA: keys/ngfw-decrypt-root-ca.pem (INSTALL-ROOT-CA.md)"
+elif [ "$SSL_TF" = "bucket" ]; then
+  note "SSL decryption configured by an older package (certificates in the bucket) - on-box state in section 5"
 elif [ "$MODE" = "intercept" ]; then
   note "in-line without SSL decryption (ssl_decryption = false)"
 fi
@@ -251,8 +279,18 @@ fi
 # ---------------------------------------------------------------------- 4. backend health
 if [ "$CHECK_HEALTH" = 1 ]; then
   hdr "4. Internal LB backend health ($BACKEND)"
-  HEALTH="$(gcloud compute backend-services get-health "$BACKEND" --region "$REGION" --project "$PROJECT" \
-      --format='value(status.healthStatus[].healthState)' 2>/dev/null | tr ';,' '\n\n' | sed '/^$/d')"
+  get_health() {
+    gcloud compute backend-services get-health "$BACKEND" --region "$REGION" --project "$PROJECT" \
+      --format='value(status.healthStatus[].healthState)' 2>/dev/null | tr ';,' '\n\n' | sed '/^$/d'
+  }
+  HEALTH="$(get_health)"
+  if [ "$WAIT" = 1 ]; then   # right after apply: give the firewalls time to boot (max WAIT_MIN)
+    waited=0
+    while { [ -z "$HEALTH" ] || printf '%s\n' "$HEALTH" | grep -qv '^HEALTHY$'; } && [ "$waited" -lt "$(( ${WAIT_MIN:-25} * 60 ))" ]; do
+      [ "$waited" = 0 ] && note "waiting for the backends to become HEALTHY (firewalls boot in 10-15 min)..."
+      sleep 30; waited=$((waited + 30)); HEALTH="$(get_health)"
+    done
+  fi
   if [ -z "$HEALTH" ]; then
     bad "no health status for backend service $BACKEND (firewalls still booting, or wrong name?)"
   else
@@ -267,9 +305,30 @@ if [ "$CHECK_HEALTH" = 1 ]; then
   fi
 fi
 
-# ---------------------------------------------------------------------- 5. ssh (read-only)
+# ---------------------------------------------------------------------- 5. on-box status (API)
+# Delegated to configure-ngfw.sh status (read-only). Skipped with --configure, because
+# configure-ngfw.sh runs the same pre-checks itself.
+CONF="$ROOT/configure-ngfw.sh"
+FW_ARGS=(--project "$PROJECT" --region "$REGION" --prefix "$PREFIX")
+[ "$WAIT" = 1 ] && FW_ARGS+=(--wait)
+HAVE_PW=0
+{ [ -n "${FW_PASSWORD:-}" ] || [ -s "$ROOT/keys/admin_password" ] || [ -t 0 ]; } && HAVE_PW=1
+if [ "$DO_API" = 1 ] && [ "$CONFIGURE" = 0 ] && [ -n "$FWS" ]; then
+  hdr "5. On-box status over the XML API (read-only)"
+  if [ ! -x "$CONF" ]; then
+    note "configure-ngfw.sh not found next to this script - skipped"
+  elif [ "$HAVE_PW" = 0 ]; then
+    note "no admin password (keys/admin_password or FW_PASSWORD) - skipped (use --no-api to hide this)"
+  else
+    "$CONF" status "${FW_ARGS[@]}" 2>&1 | sed -n '/^  /p'
+    rc="${PIPESTATUS[0]}"
+    FAIL=$((FAIL + rc))
+  fi
+fi
+
+# ---------------------------------------------------------------------- 6. ssh (read-only)
 if [ "$DO_SSH" = 1 ]; then
-  hdr "5. On-box checks over SSH (read-only show commands)"
+  hdr "6. On-box checks over SSH (read-only show commands)"
   if [ ! -f "$SSH_KEY" ]; then
     bad "SSH key $SSH_KEY not found (use --ssh-key)"
   elif [ -n "$FWS" ]; then
@@ -298,4 +357,16 @@ fi
 
 echo
 if [ "$FAIL" -eq 0 ]; then echo "All checks passed."; else echo "$FAIL check(s) failed."; fi
+
+# ---------------------------------------------------------------------- --configure
+if [ "$CONFIGURE" = 1 ]; then
+  if [ "$FAIL" -ne 0 ]; then
+    echo "Not configuring the firewalls: fix the $FAIL failed check(s) above first."
+    exit "$FAIL"
+  fi
+  [ -x "$CONF" ] || { echo "configure-ngfw.sh not found next to this script" >&2; exit 1; }
+  hdr "Configuring the firewalls: ./configure-ngfw.sh all"
+  "$CONF" all "${FW_ARGS[@]}" ${CONF_ARGS[@]+"${CONF_ARGS[@]}"}
+  exit $?
+fi
 exit "$FAIL"

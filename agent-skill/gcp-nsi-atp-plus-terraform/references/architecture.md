@@ -59,37 +59,53 @@ counterparts (same names) and can add **SSL Forward Proxy** decryption.
 * Forwarding rules with `is_mirroring_collector = false`, an **intercept deployment per
   zone** and a global **intercept deployment group** (`<prefix>-deployment-group`).
 * With `ssl_decryption = true` (`decryption.tf`):
-  * **Root CA**, chosen by `decrypt_root`:
-    * `local` (default): `tls_self_signed_cert`, RSA 4096, `pathlen:1`, generated on the
-      laptop. No cost, no extra API. The root private key exists only in
-      `producer/terraform.tfstate`.
-    * `cas`: Certificate Authority Service **ENTERPRISE** CA pool + self-signed root CA
-      (`cas_create_pool`), or an existing ENTERPRISE pool. (DEVOPS pools cannot be used:
-      their certificates are not stored, so Terraform cannot read them.) New pool / CA IDs
-      are `<prefix>-ngfw-decrypt-<hex>` / `<prefix>-ngfw-root-<hex>` (`random_id`): CAS
-      **never** allows a deleted pool or CA ID to be reused in the same project and
-      location, so fixed names would break deploy -> destroy -> deploy.
-      **Billing:** an ENTERPRISE CA is billed per month while it exists - enabled, staged
-      or *disabled*; only deletion stops it (plus a per-certificate fee). The CA is created
-      with `deletion_protection = false`, `skip_grace_period = true` and
-      `ignore_active_certificates_on_deletion = true`, so `./destroy.sh` deletes it at once
-      (no 30-day pending-deletion period), then the pool, and afterwards lists any
-      `<prefix>-ngfw-*` pool still present in the CAS location.
-  * **forward-trust** CA: key from `tls_private_key`, certificate signed by the root
-    (`is_ca`, keyCertSign/cRLSign). It cannot issue further CAs: `cas` sets path length
-    0 on it; `local` relies on the root's `pathlen:1` (the `tls` provider cannot write an
-    explicit `pathlen:0`) - a CA below forward-trust fails validation with "path length
-    constraint exceeded" (tested with openssl). **forward-untrust** CA: self-signed.
-  * Rendered into `bootstrap.xml`: `shared/certificate` (`decrypt-root-ca` without key - completes
-    the chain; forward-trust + forward-untrust with **plain PEM keys**, which PAN-OS
-    encrypts with its master key on commit), `shared/ssl-decrypt`, and an enabled
-    `decryption` rule (ssl-forward-proxy, data -> data, service-https, fixed uuid).
-    Verified on PAN-OS 11.1.4.
+  * **Certificate source** (`decrypt_cert_source`; options compared in the README section
+    "SSL decryption: choosing the forward-trust certificate"):
+    * `local` (default, POC / POV): Terraform's `tls` provider creates the CAs below.
+    * `manual`: Terraform creates no certificates. The customer creates them on the
+      firewall (PAN-OS self-signed CA, or a CSR signed by the enterprise PKI - production
+      best practice) or pushes them from Panorama / Strata Cloud Manager;
+      `configure-ngfw.sh certs` only checks that `ssl-decrypt` names a Forward Trust and a
+      Forward Untrust certificate with a key, then creates the rule. (HSM is not available
+      for VM-Series.)
+  * **Root CA** (`local`): `tls_self_signed_cert`, RSA 4096, `pathlen:1`, generated on the
+    laptop. No cost, no extra API. The root private key exists only in
+    `producer/terraform.tfstate`.
+  * **forward-trust** CA (`local`): key from `tls_private_key`, certificate signed by the
+    root (`is_ca`, keyCertSign/cRLSign). It cannot issue further CAs: it relies on the
+    root's `pathlen:1` (the `tls` provider cannot write an explicit `pathlen:0`) - a CA below
+    forward-trust fails validation with "path length constraint exceeded" (tested with
+    openssl). **forward-untrust** CA: self-signed.
+  * **Not in `bootstrap.xml`.** PAN-OS keeps a private key from `bootstrap.xml` as plain
+    PEM and then rejects **every** commit (`Certificate 'ngfw-forward-trust' failed to load:
+    can't get key` - seen on PAN-OS 12.2.3; the firewall then runs without loopbacks and
+    the LB backends stay UNHEALTHY). Only keys imported through the API / web UI are
+    stored encrypted with the master key. (The earlier 11.1.4 test pushed the config
+    through the API, which is why it seemed to work.)
+  * `./configure-ngfw.sh certs` (also run by `./verify-ngfw.sh --configure`) reads the
+    sensitive output `decryption_bundle` and, per firewall, imports `decrypt-root-ca`
+    (certificate only), `ngfw-forward-trust` and `ngfw-forward-untrust` (certificate + key,
+    sent with a one-time passphrase, `type=import&category=keypair`), sets
+    `shared/ssl-decrypt` and the `decryption` rule (ssl-forward-proxy, data -> data,
+    service-https; **enabled**, `--disable-decryption` for disabled) and commits. Re-runs
+    skip certificates whose fingerprint matches and whose key is stored encrypted.
+  * Firewalls the autoscaler adds later boot without certificates: run
+    `./configure-ngfw.sh certs` again (`./verify-ngfw.sh` reports missing certificates), or
+    push them from Panorama / Strata Cloud Manager in production.
   * Output `decryption.root_ca_pem` (written to `keys/ngfw-decrypt-root-ca.pem` by
     `deploy.sh`) - must be installed in every inspected workload's trust store.
-  * The forward-trust **private key** is stored in the bootstrap bucket (firewall service
-    account only) and the local Terraform state (with `local`, the root key as well).
+  * The forward-trust **private key** is stored in the local Terraform state (with `local`,
+    the root key as well) and on the firewalls (encrypted). It is no longer in the bucket.
     A destroy + redeploy creates a **new** root CA - re-install it on the workloads.
+
+## Content updates (both modes)
+* `bootstrap.xml` schedules `download-and-install` for threats/apps (every 30 min),
+  antivirus (hourly) and WildFire (every minute), so every firewall - including autoscaled
+  ones - keeps itself current. Format verified on PAN-OS 12.2.3.
+* `./configure-ngfw.sh content` installs the latest content at once, in the required order
+  (threat/app content first - PAN-OS refuses antivirus before it - then antivirus, then
+  WildFire), skips packages without a licence and reports the Frontier Virtual Patching
+  content minimum (9157-10279).
 
 ## Consumer (`consumer/`) - existing networks only
 * **Mirroring** / **intercept endpoint group** -> producer deployment group (same mode).
