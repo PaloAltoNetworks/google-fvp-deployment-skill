@@ -137,6 +137,9 @@ print("; ".join(out))')"
     fi
     rm -rf "$rt"
   fi
+  if grep -Eq '^[[:space:]]*ssl_decryption[[:space:]]*=[[:space:]]*true' "$PKG/producer/terraform.tfvars" 2>/dev/null; then
+    [ -s "$PKG/INSTALL-ROOT-CA.md" ] && ok "INSTALL-ROOT-CA.md (SSL decryption)" || bad "INSTALL-ROOT-CA.md missing (SSL decryption is on)"
+  fi
   grep -q 'geneve-inspect:enable' "$PKG/producer/bootstrap_files/init-cfg.txt" 2>/dev/null \
     && ok "init-cfg.txt enables geneve-inspect" || bad "init-cfg.txt lacks geneve-inspect:enable"
   [ -s "$PKG/producer/bootstrap_files/my_palo_key.pub" ] && ok "my_palo_key.pub" \

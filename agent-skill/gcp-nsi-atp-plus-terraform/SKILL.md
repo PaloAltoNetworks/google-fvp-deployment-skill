@@ -149,7 +149,8 @@ Report the build warnings, the validation result and the output paths (`./nsi-pa
 `./nsi-package.zip`). Next steps for the user: `cd nsi-package && ./deploy.sh plan`, then
 `./deploy.sh apply`, then (10-15 min later) `./verify-ngfw.sh` to confirm the firewall
 loopbacks match the internal LB forwarding rules and the backends are healthy, then
-`POST-DEPLOY-ATP-PLUS.md`.
+`POST-DEPLOY-ATP-PLUS.md` (with SSL decryption: `INSTALL-ROOT-CA.md` to trust the root CA on
+the workloads).
 
 ### B. Python sandbox without access to the user's disk (Gemini Enterprise, Gemini app)
 
@@ -173,7 +174,8 @@ Output each file in its own fenced code block, preceded by its path, in this ord
 5. `consumer/terraform.tfvars` - from the answers; omit `deployment_group` when scope is
    `both` (`deploy.sh` wires it from the producer output).
 6. `deploy.sh`, `destroy.sh`, `verify-ngfw.sh` (producer scopes), `.gitignore` (from
-   `gitignore.txt`) and `POST-DEPLOY-ATP-PLUS.md` (= `references/atp-plus-fvp.md`).
+   `gitignore.txt`) and `POST-DEPLOY-ATP-PLUS.md` (= `references/atp-plus-fvp.md`); with SSL
+   decryption also `INSTALL-ROOT-CA.md` (= `references/install-root-ca.md`).
 
 Tell the user to run `chmod +x deploy.sh destroy.sh verify-ngfw.sh` before `./deploy.sh plan`.
 
@@ -200,6 +202,7 @@ FVP tab missing on the POC image, skill upload limits.
 | `references/architecture.md` | what gets deployed and why |
 | `references/local-prerequisites.md` | tools, auth, APIs, IAM roles, quotas |
 | `references/atp-plus-fvp.md` | ATP Plus / FVP checklist (copied into the package) |
+| `references/install-root-ca.md` | Linux step-by-step: trust the decryption root CA (copied into SSL-decryption packages as `INSTALL-ROOT-CA.md`) |
 | `assets/templates/producer/bootstrap_files/bootstrap.xml.tpl.txt` | firewall config template: per-zone loopbacks on the LB forwarding-rule IPs, health-check rules, logical-router default route |
 | `assets/templates/producer/decryption.tf.txt` | in-line SSL Forward Proxy: local (tls) or CAS root CA (random-suffixed pool/CA IDs), forward-trust CA signed by it, self-signed forward-untrust CA |
 | `assets/templates/package/verify-ngfw.sh` | post-deploy check: loopbacks vs. forwarding rules (terraform / gcloud), uploaded bootstrap.xml, backend health, optional read-only SSH |

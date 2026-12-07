@@ -109,7 +109,8 @@ included as `POST-DEPLOY-ATP-PLUS.md`.*
 3. Build (see SKILL.md *Building the package*), validate, and report the output path(s).
 4. Show next steps: `cd nsi-package && ./deploy.sh plan`, then `./deploy.sh apply`, then
    (10-15 min later) `./verify-ngfw.sh`, then `POST-DEPLOY-ATP-PLUS.md`. With SSL decryption:
-   distribute `keys/ngfw-decrypt-root-ca.pem` to the workloads' trust stores.
+   distribute `keys/ngfw-decrypt-root-ca.pem` to the workloads' trust stores
+   (step by step for Linux: `INSTALL-ROOT-CA.md` in the package).
 
 ---
 

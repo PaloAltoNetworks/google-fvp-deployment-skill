@@ -180,7 +180,7 @@ if [ "$ACTION" != "plan" ]; then
     if terraform -chdir="$ROOT/producer" output -json decryption 2>/dev/null \
         | python3 -c 'import json,sys; print(json.load(sys.stdin)["root_ca_pem"].strip())' >"$ROOT/keys/ngfw-decrypt-root-ca.pem" 2>/dev/null \
         && [ -s "$ROOT/keys/ngfw-decrypt-root-ca.pem" ]; then
-      warn "SSL decryption is ON: install keys/ngfw-decrypt-root-ca.pem (the decryption root CA) in the trust store of every inspected workload, otherwise decrypted HTTPS fails with certificate errors."
+      warn "SSL decryption is ON: install keys/ngfw-decrypt-root-ca.pem (the decryption root CA) in the trust store of every inspected workload, otherwise decrypted HTTPS fails with certificate errors. Step by step (Linux): INSTALL-ROOT-CA.md"
     else
       rm -f "$ROOT/keys/ngfw-decrypt-root-ca.pem"
       warn "SSL decryption is ON: export the decryption root CA with: terraform -chdir=producer output -json decryption"

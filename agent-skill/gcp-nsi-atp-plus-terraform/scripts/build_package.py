@@ -523,6 +523,8 @@ def build(a, out, keygen=True):
         files["verify-ngfw.sh"] = (read(os.path.join(pkg, "verify-ngfw.sh")), True)
     files[".gitignore"] = (read(os.path.join(pkg, "gitignore.txt")), False)
     files["POST-DEPLOY-ATP-PLUS.md"] = (read(os.path.join(REFERENCES, "atp-plus-fvp.md")), False)
+    if scope in ("both", "producer") and (a.get("decryption") or {}).get("ssl_forward_proxy"):
+        files["INSTALL-ROOT-CA.md"] = (read(os.path.join(REFERENCES, "install-root-ca.md")), False)
     sanitized = json.loads(json.dumps(a))
     sanitized.get("producer", {}).pop("authcodes_file", None)
     files["answers.json"] = (json.dumps(sanitized, indent=2) + "\n", False)

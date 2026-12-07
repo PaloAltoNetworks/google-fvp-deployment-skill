@@ -138,6 +138,7 @@ nsi-package/
 ├── deploy.sh / destroy.sh
 ├── verify-ngfw.sh            post-deploy check: firewall loopbacks = internal LB IPs, backends healthy
 ├── POST-DEPLOY-ATP-PLUS.md   ATP Plus / Frontier Virtual Patching checklist
+├── INSTALL-ROOT-CA.md        SSL decryption only: trust the root CA on Linux workloads
 └── answers.json              your answers (re-use them to regenerate the package)
 ```
 
@@ -161,7 +162,7 @@ chmod +x deploy.sh destroy.sh
 * **in-line with SSL decryption:** the forward-trust CA (signed by the local or CAS root), a self-signed forward-untrust CA, the root CA certificate and an enabled SSL Forward Proxy decryption rule - so firewalls the autoscaler adds later decrypt from first boot as well.
 
 > [!IMPORTANT]
-> **SSL decryption:** after `./deploy.sh apply`, install `keys/ngfw-decrypt-root-ca.pem` (the decryption root CA) in the trust store of every inspected workload (OS, browsers, language runtimes, container images). Otherwise decrypted HTTPS fails with certificate errors. Keep `producer/terraform.tfstate` private: it contains the forward-trust private key (and, with `root_ca = local`, the root private key). A destroy + redeploy creates a new root CA.
+> **SSL decryption:** after `./deploy.sh apply`, install `keys/ngfw-decrypt-root-ca.pem` (the decryption root CA) in the trust store of every inspected workload (OS, browsers, language runtimes, container images). Otherwise decrypted HTTPS fails with certificate errors. Keep `producer/terraform.tfstate` private: it contains the forward-trust private key (and, with `root_ca = local`, the root private key). A destroy + redeploy creates a new root CA. Step by step: [Install the decryption root CA on a Linux host](#install-the-decryption-root-ca-on-a-linux-host).
 
 The firewalls take about 10-15 minutes to boot. Then check that they are wired to the load balancer:
 
@@ -176,6 +177,63 @@ To log in:
 gcloud compute instances list --filter="name~panw-firewall" --project <producer-project>
 ssh -i keys/panw_admin admin@<mgmt-ip>     # web UI: https://<mgmt-ip>, user admin, password in keys/admin_password
 ```
+
+#### Install the decryption root CA on a Linux host
+
+Only for in-line inspection with SSL decryption. The firewall re-signs every decrypted HTTPS site with its forward-trust CA, which chains to `keys/ngfw-decrypt-root-ca.pem`. Every inspected workload must trust that root. The file holds only the public certificate, so it is safe to copy. The package's `INSTALL-ROOT-CA.md` has the full guide, including Java, browsers, Alpine images and troubleshooting.
+
+**1. Check the certificate (laptop).** Note the fingerprint.
+
+```bash
+cd nsi-package
+openssl x509 -in keys/ngfw-decrypt-root-ca.pem -noout -subject -enddate -fingerprint -sha256
+```
+
+**2. Copy it to the host (laptop).**
+
+```bash
+gcloud compute scp keys/ngfw-decrypt-root-ca.pem <vm-name>:/tmp/ \
+  --zone <zone> --project <consumer-project>        # no public IP: add --tunnel-through-iap
+```
+
+**3. Add it to the OS trust store (host).**
+
+```bash
+# Debian / Ubuntu - the file name MUST end in .crt
+sudo cp /tmp/ngfw-decrypt-root-ca.pem /usr/local/share/ca-certificates/ngfw-decrypt-root-ca.crt
+sudo update-ca-certificates                          # expect "1 added"
+
+# RHEL / Rocky / Alma / CentOS Stream / Fedora
+sudo cp /tmp/ngfw-decrypt-root-ca.pem /etc/pki/ca-trust/source/anchors/
+sudo update-ca-trust
+
+# SUSE / SLES
+sudo cp /tmp/ngfw-decrypt-root-ca.pem /etc/pki/trust/anchors/
+sudo update-ca-certificates
+```
+
+**4. Test (host).**
+
+```bash
+openssl x509 -in /tmp/ngfw-decrypt-root-ca.pem -noout -fingerprint -sha256   # same as step 1
+curl -sSI https://www.google.com | head -1                                  # HTTP/2 200, no certificate error
+echo | openssl s_client -connect www.google.com:443 -servername www.google.com 2>/dev/null \
+  | openssl x509 -noout -issuer
+# issuer=... CN = NGFW Forward Trust CA  -> decrypted by the firewall and trusted
+# issuer=the site's public CA            -> not decrypted: check the consumer rules and Monitor > Logs > Decryption
+```
+
+**5. Runtimes with their own trust store.** Restart long-running services afterwards.
+
+| Client | What to do |
+| :-- | :-- |
+| curl, wget, git, Go, apt / dnf | covered by step 3 |
+| Python `requests` / `pip` | `export REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt` (RHEL: `/etc/pki/tls/certs/ca-bundle.crt`) |
+| Node.js | `export NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/ngfw-decrypt-root-ca.crt` |
+| Java (own `cacerts`) | `sudo keytool -importcert -cacerts -alias ngfw-decrypt-root -file /tmp/ngfw-decrypt-root-ca.pem -storepass changeit -noprompt` |
+| Container images | `COPY` the file to `/usr/local/share/ca-certificates/ngfw-decrypt-root-ca.crt`, `RUN update-ca-certificates`, rebuild |
+
+For many hosts, use a startup script, configuration management or your golden image. **After a destroy + redeploy** the root is new: remove the old file (Debian/Ubuntu: `sudo rm /usr/local/share/ca-certificates/ngfw-decrypt-root-ca.crt && sudo update-ca-certificates --fresh`; RHEL: `sudo rm /etc/pki/ca-trust/source/anchors/ngfw-decrypt-root-ca.pem && sudo update-ca-trust`) and install the new one. Do the same at the end of the POC.
 
 > [!NOTE]
 > `bootstrap.xml` is applied at **first boot**. If you later change the data subnet, prefix or region, run `./deploy.sh producer` and replace the firewalls (`verify-ngfw.sh` prints the command). The template uses the Advanced Routing Engine (`logical-router`) and a config version derived from the image name; validate it once with a test boot before production.
