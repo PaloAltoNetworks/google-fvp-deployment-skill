@@ -487,52 +487,108 @@ step_schedule() {
   fi
 }
 # ---------------------------------------------------------------------- step: content
-# Order matters: antivirus is refused until threat/app content is installed.
+# Order matters: PAN-OS offers NO antivirus version until threat/app content is installed
+# and active ("Virus updates are available but you must first update threat content").
+# The bootstrap update schedule may install threat content at the same moment (PAN-OS
+# 12.2.3: the scheduled install ran while this script checked antivirus, so the check got
+# no versions). So: wait for running update jobs, wait until threat content is active,
+# re-check antivirus for up to AV_RETRY_S, and FAIL if it is still missing.
+AV_RETRY_S="${AV_RETRY_S:-600}"
+POLL_S="${POLL_S:-10}"
+
+wait_idle() {  # wait_idle <job-types-regex> <timeout-s>: until no such job is running
+  local types="$1" to="$2" t=0 busy
+  while :; do
+    busy="$(op '<show><jobs><all></all></jobs></show>' | X busy | tr ' ' '\n' | grep -E "^($types):" | tr '\n' ' ')"
+    [ -z "${busy// /}" ] && return 0
+    if [ "$t" -ge "$to" ]; then note "$NAME: job(s) still running after ${to}s: $busy"; return 1; fi
+    [ "$t" = 0 ] && note "$NAME: waiting for running update job(s): $busy (e.g. the scheduled content update)"
+    sleep "$POLL_S"; t=$((t + POLL_S))
+  done
+}
+sysver() { op '<show><system><info></info></system></show>' | X fields "$1"; }
+wait_threat_active() {  # until threat-version is set (antivirus depends on it), max $1 s
+  local to="$1" t=0 v
+  while :; do
+    v="$(sysver threat-version)"
+    case "$v" in ""|-|0) ;; *) return 0 ;; esac
+    [ "$t" -ge "$to" ] && return 1
+    sleep "$POLL_S"; t=$((t + POLL_S))
+  done
+}
+# update_one <api-name> <label> <job-type> <system-info-field>: check (antivirus: retried
+# while not offered yet), download, install; returns 1 (and counts a FAIL) on failure.
+update_one() {
+  local t="$1" label="$2" jobtype="$3" field="$4" chk latest dl cur r job before_id waited=0 retry=0
+  [ "$t" = "anti-virus" ] && retry="$AV_RETRY_S"
+  wait_idle "Downld|Content|Antivirus|WildFire" 900 || true
+  while :; do
+    chk="$(T=180 op "<request><$t><upgrade><check></check></upgrade></$t></request>")"
+    if [ "$(printf '%s' "$chk" | X status)" != "success" ]; then
+      bad "$NAME: $label update check failed: $(printf '%s' "$chk" | X msg) (DNS / internet access from the management interface?)"
+      return 1
+    fi
+    read -r latest dl cur <<<"$(printf '%s' "$chk" | X latest)"
+    [ "$latest" != "none" ] && break
+    if [ "$waited" -ge "$retry" ]; then
+      bad "$NAME: no $label version offered: $(printf '%s' "$chk" | X msg)"
+      note "$NAME: re-run ./configure-ngfw.sh content in a few minutes, or Device > Dynamic Updates > Check Now"
+      return 1
+    fi
+    [ "$waited" = 0 ] && note "$NAME: $label not offered yet ($(printf '%s' "$chk" | X msg | cut -c1-80)) - re-checking for up to $((retry / 60)) min"
+    sleep 30; waited=$((waited + 30))
+  done
+  [ "$waited" -gt 0 ] && note "$NAME: $label offered after ${waited}s"
+  if [ "$latest" = "$cur" ]; then ok "$NAME: $label $cur is the latest"; return 0; fi
+  if [ "$dl" != "yes" ]; then
+    r="$(T=180 op "<request><$t><upgrade><download><latest/></download></upgrade></$t></request>")"
+    [ "$(printf '%s' "$r" | X status)" = "success" ] || { bad "$NAME: $label download refused: $(printf '%s' "$r" | X msg)"; return 1; }
+    T=60 wait_job "$(printf '%s' "$r" | X job)" 1200 "$label $latest downloaded" || return 1
+  fi
+  wait_idle "Content|Antivirus|WildFire" 900 || true
+  # The update schedule may have installed it in the meantime.
+  if [ "$(sysver "$field")" = "$latest" ]; then ok "$NAME: $label $latest installed (by the update schedule)"; return 0; fi
+  before_id="$(op '<show><jobs><all></all></jobs></show>' | X maxjob)"
+  r="$(T=180 op "<request><$t><upgrade><install><version>latest</version></install></upgrade></$t></request>")"
+  job="$(printf '%s' "$r" | X job)"
+  if [ -z "$job" ] && printf '%s' "$r" | grep -q 'Command succeeded with no output'; then
+    # PAN-OS 12.2 answers status="error" + "Command succeeded with no output" but DOES
+    # start the install job: pick up the new job of that type.
+    sleep 5
+    job="$(op '<show><jobs><all></all></jobs></show>' | X newjob "$before_id" "$jobtype")"
+  fi
+  [ -n "$job" ] || { bad "$NAME: $label install refused: $(printf '%s' "$r" | X msg)"; return 1; }
+  T=60 wait_job "$job" 1800 "$label $latest installed"
+}
+
 step_content() {
-  local lic has_tp=0 has_wf=0 t chk latest dl cur r label job before_id JOBTYPE
+  local lic has_tp=0 has_wf=0
   lic="$(op '<request><license><info></info></license></request>' | X licenses)"
   printf '%s\n' "$lic" | grep -qi 'threat prevention' && has_tp=1
   printf '%s\n' "$lic" | grep -qi 'wildfire' && has_wf=1
   [ "$has_tp" = 1 ] || note "$NAME: no Threat Prevention licence - application content only, no antivirus"
-  for t in content anti-virus wildfire; do
-    case "$t" in
-      content)    label="threat/app content"; JOBTYPE=Content ;;
-      anti-virus) label="antivirus"; JOBTYPE=Antivirus; [ "$has_tp" = 1 ] || continue ;;
-      wildfire)   label="WildFire";  JOBTYPE=WildFire
-                  [ "$has_wf" = 1 ] || { note "$NAME: no WildFire licence - WildFire skipped"; continue; } ;;
-    esac
-    chk="$(T=180 op "<request><$t><upgrade><check></check></upgrade></$t></request>")"
-    if [ "$(printf '%s' "$chk" | X status)" != "success" ]; then
-      bad "$NAME: $label update check failed: $(printf '%s' "$chk" | X msg) (DNS / internet access from the management interface?)"
-      continue
-    fi
-    read -r latest dl cur <<<"$(printf '%s' "$chk" | X latest)"
-    if [ "$latest" = "none" ]; then note "$NAME: no $label version offered: $(printf '%s' "$chk" | X msg)"; continue; fi
-    if [ "$latest" = "$cur" ]; then ok "$NAME: $label $cur is the latest"; continue; fi
-    if [ "$dl" != "yes" ]; then
-      r="$(T=180 op "<request><$t><upgrade><download><latest/></download></upgrade></$t></request>")"
-      [ "$(printf '%s' "$r" | X status)" = "success" ] || { bad "$NAME: $label download refused: $(printf '%s' "$r" | X msg)"; continue; }
-      T=60 wait_job "$(printf '%s' "$r" | X job)" 1200 "$label $latest downloaded" || continue
-    fi
-    before_id="$(op '<show><jobs><all></all></jobs></show>' | X maxjob)"
-    r="$(T=180 op "<request><$t><upgrade><install><version>latest</version></install></upgrade></$t></request>")"
-    job="$(printf '%s' "$r" | X job)"
-    if [ -z "$job" ] && printf '%s' "$r" | grep -q 'Command succeeded with no output'; then
-      # PAN-OS 12.2 answers status="error" + "Command succeeded with no output" but DOES
-      # start the install job: pick up the new job of that type.
-      sleep 5
-      job="$(op '<show><jobs><all></all></jobs></show>' | X newjob "$before_id" "$JOBTYPE")"
-    fi
-    [ -n "$job" ] || { bad "$NAME: $label install refused: $(printf '%s' "$r" | X msg)"; continue; }
-    T=60 wait_job "$job" 1800 "$label $latest installed" || continue
-  done
+  update_one content "threat/app content" Content app-version
+  if [ "$has_tp" = 1 ]; then
+    if wait_threat_active 300; then update_one anti-virus antivirus Antivirus av-version
+    else bad "$NAME: threat content not active after 5 min - antivirus cannot be installed yet (re-run ./configure-ngfw.sh content)"; fi
+  fi
+  if [ "$has_wf" = 1 ]; then update_one wildfire WildFire WildFire wildfire-version
+  else note "$NAME: no WildFire licence - WildFire skipped"; fi
   show_versions
 }
 
-show_versions() {
-  local app thr av wf
+show_versions() {  # installed versions; FAIL for a licensed package that is not installed
+  local app thr av wf lic
   read -r app thr av wf <<<"$(op '<show><system><info></info></system></show>' | X fields app-version threat-version av-version wildfire-version)"
   note "$NAME: installed app $app | threat $thr | antivirus $av | WildFire $wf"
+  lic="$(op '<request><license><info></info></license></request>' | X licenses)"
+  if printf '%s\n' "$lic" | grep -qi 'threat prevention'; then
+    case "$thr" in ""|-|0) bad "$NAME: threat content NOT installed - run ./configure-ngfw.sh content" ;; esac
+    case "$av" in ""|-|0) bad "$NAME: antivirus NOT installed - run ./configure-ngfw.sh content (or Device > Dynamic Updates > Check Now)" ;; esac
+  fi
+  if printf '%s\n' "$lic" | grep -qi 'wildfire'; then
+    case "$wf" in ""|-|0) bad "$NAME: WildFire NOT installed - run ./configure-ngfw.sh content" ;; esac
+  fi
   if [ "$app" != "-" ] && [ "$(X verge "$app" "$FVP_MIN_CONTENT")" = "yes" ] && [ "$thr" != "-" ] && [ "$thr" != "0" ]; then
     ok "$NAME: content meets the Frontier Virtual Patching minimum ($FVP_MIN_CONTENT)"
   else

@@ -103,9 +103,12 @@ counterparts (same names) and can add **SSL Forward Proxy** decryption.
   antivirus (hourly) and WildFire (every minute), so every firewall - including autoscaled
   ones - keeps itself current. Format verified on PAN-OS 12.2.3.
 * `./configure-ngfw.sh content` installs the latest content at once, in the required order
-  (threat/app content first - PAN-OS refuses antivirus before it - then antivirus, then
-  WildFire), skips packages without a licence and reports the Frontier Virtual Patching
-  content minimum (9157-10279).
+  (threat/app content first - PAN-OS offers no antivirus version until threat content is
+  installed and active - then antivirus, then WildFire). It waits for running update jobs
+  (the schedule may be installing content at the same moment), waits for the threat version,
+  re-checks antivirus for up to `AV_RETRY_S` (600 s), skips packages without a licence, and
+  reports `[FAIL]` for a licensed package that is still not installed (also in `status`
+  and `verify-ngfw.sh`). It reports the Frontier Virtual Patching content minimum (9157-10279).
 
 ## Consumer (`consumer/`) - existing networks only
 * **Mirroring** / **intercept endpoint group** -> producer deployment group (same mode).

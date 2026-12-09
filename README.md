@@ -182,7 +182,7 @@ The firewalls take about 10-15 minutes to boot. Then check them and finish the c
 | pre-checks | API login, chassis ready, mode normal, no job running, last commit OK |
 | `certs` (in-line + SSL decryption) | imports the root CA (certificate only) and the forward-trust / forward-untrust CAs with their keys over the XML API, sets `ssl-decrypt` and the decryption rule (**enabled**; add `--disable-decryption` to keep it off), commits |
 | `schedule` | content update schedule (already in `bootstrap.xml`; re-applied if missing) |
-| `content` | downloads and installs the latest threat/app content, then antivirus, then WildFire; reports the Frontier Virtual Patching content minimum |
+| `content` | downloads and installs the latest threat/app content, then antivirus (PAN-OS offers it only once threat content is active - the script waits and re-checks for up to 10 minutes), then WildFire; fails if a licensed package is still not installed; reports the Frontier Virtual Patching content minimum |
 
 Each step can also run on its own: `./configure-ngfw.sh status | certs | schedule | content [--firewall <name|ip>]`. The admin password comes from `keys/admin_password` (or `FW_PASSWORD`). Run `./configure-ngfw.sh certs` again after the autoscaler adds a firewall.
 
